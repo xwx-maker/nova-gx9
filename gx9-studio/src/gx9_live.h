@@ -49,6 +49,112 @@ static inline u8 gx9_flash_icon(u8 hw, u8 remap, u8 mode)
     return mode < 2 ? HUD_FLASH_AUTO : mode < 4 ? HUD_FLASH_ON : HUD_FLASH_SLOW;
 }
 
+/* Full firmware flash state mapper matching 0x04018b32 (is_flash_disabled) + 0x04018b54:
+ *   - u_flags88 bit 20 (0x03eaf088): Silent Mode / Electronic Shutter / Flash-inhibited -> OFF.
+ *   - hw bit 2 (0x0612b127): pop-up / hotshoe flash physically ready.
+ *   - remap (0x0613b584) + u_mode (0x03eaf074): effective AUTO / ON / SLOW / OFF. */
+static inline u8 gx9_flash_icon_ex(u8 hw, u8 remap, u8 u_mode, u32 u_flags88)
+{
+    if ((u_flags88 & (1u << 20)) != 0u) return HUD_FLASH_OFF;
+    return gx9_flash_icon(hw, remap, u_mode);
+}
+
+/* Clamp live WB shift from GX9_ST_S2+0x490/+0x492 (valid OEM range -9..+9; sentinel/garbage -> 0). */
+static inline i8 gx9_wb_shift_clamp(int raw)
+{
+    return (raw >= -9 && raw <= 9) ? (i8)raw : 0;
+}
+
+/* Format OEM WB shift axes (A>0 / B<0, G>0 / M<0) into 0..2 compact strings. Zero -> empty (zero residual). */
+static inline int gx9_wb_shift_fmt(i8 ab, i8 gm, char line1[6], char line2[6])
+{
+    line1[0] = '\0';
+    line2[0] = '\0';
+    ab = gx9_wb_shift_clamp((int)ab);
+    gm = gx9_wb_shift_clamp((int)gm);
+    int n = 0;
+    if (ab != 0) {
+        char *dst = (n == 0) ? line1 : line2;
+        int mag = (ab > 0) ? (int)ab : -(int)ab;
+        dst[0] = (ab > 0) ? 'A' : 'B';
+        dst[1] = (char)('0' + mag);
+        dst[2] = '\0';
+        n++;
+    }
+    if (gm != 0) {
+        char *dst = (n == 0) ? line1 : line2;
+        int mag = (gm > 0) ? (int)gm : -(int)gm;
+        dst[0] = (gm > 0) ? 'G' : 'M';
+        dst[1] = (char)('0' + mag);
+        dst[2] = '\0';
+        n++;
+    }
+    return n;
+}
+
+/* Compact 32-bit digest of all non-level HUD fields so flash/WB/exposure changes repaint immediately. */
+static inline u32 gx9_hud_state_sig(const gx9_hud_state_t *st)
+{
+    if (!st) return 0u;
+    u32 h = 2166136261u;
+    #define GX9_HUD_HASH_U32(v) do { h ^= (u32)(v); h *= 16777619u; } while (0)
+    GX9_HUD_HASH_U32((u32)st->lut_enabled | ((u32)st->wm_enabled << 8) |
+                     ((u32)st->bat_pct << 16) | ((u32)(u8)st->ev_thirds << 24));
+    GX9_HUD_HASH_U32((u32)st->show_lut_badge | ((u32)st->mode_kind << 8) |
+                     ((u32)st->is_mf << 16) | ((u32)st->qual_mode << 24));
+    GX9_HUD_HASH_U32((u32)st->flash_mode | ((u32)st->meter_mode << 8) |
+                     ((u32)st->is_stabilized << 16) | ((u32)st->hud_grid << 24));
+    GX9_HUD_HASH_U32((u32)(u8)st->wb_ab | ((u32)(u8)st->wb_gm << 8) |
+                     ((u32)st->fn_drawer_open << 16) | ((u32)st->preserve_fn << 24));
+    GX9_HUD_HASH_U32(st->shots_left);
+    GX9_HUD_HASH_U32((u32)(u16)st->exif.av_apex256 | ((u32)(u16)st->exif.tv_apex256 << 16));
+    GX9_HUD_HASH_U32(st->exif.iso ^ ((u32)st->exif.av_ok << 28) ^ ((u32)st->exif.tv_ok << 29) ^ ((u32)st->exif.iso_ok << 30));
+    for (u32 i = 0u; i < 4u && st->mode_str[i]; i++) GX9_HUD_HASH_U32((u8)st->mode_str[i]);
+    for (u32 i = 0u; i < 6u && st->af_str[i]; i++)   GX9_HUD_HASH_U32((u8)st->af_str[i]);
+    for (u32 i = 0u; i < 8u && st->wb_str[i]; i++)   GX9_HUD_HASH_U32((u8)st->wb_str[i]);
+    for (u32 i = 0u; i < 8u && st->clock_str[i]; i++) GX9_HUD_HASH_U32((u8)st->clock_str[i]);
+    for (u32 i = 0u; i < 28u && st->film_name[i]; i++) GX9_HUD_HASH_U32((u8)st->film_name[i]);
+    #undef GX9_HUD_HASH_U32
+    return h;
+}
+
+/* Dual-buffer Q-Menu modal hysteresis step:
+ *   - is_swap_hook=1 (gx9_hud_before on freshly rendered incoming): primary is newest frame.
+ *   - is_swap_hook=0 (gx9_ldr_step on front): peek other so touch-open on back buffer yields on frame 0.
+ *   - When exiting modal, requires clean confirmation frames before dropping modal (prevents mid-close tearing),
+ *     yet never deadlocks even if Panasonic only redraws front once after closing Q-Menu. */
+static inline u8 gx9_qmenu_modal_step(u8 prev_modal, u8 d_primary, u8 d_other,
+                                      int is_swap_hook, u8 *clear_streak)
+{
+    if (d_primary) {
+        if (clear_streak) *clear_streak = 0u;
+        return 1u;
+    }
+    if (!prev_modal) {
+        if (!is_swap_hook && d_other) {
+            if (clear_streak) *clear_streak = 0u;
+            return 1u;
+        }
+        if (clear_streak) *clear_streak = 0u;
+        return 0u;
+    }
+    /* prev_modal == 1 && d_primary == 0: primary buffer is clean. */
+    if (!d_other) {
+        /* Both OSD0 and OSD1 are clean -> exit immediately without tearing! */
+        if (clear_streak) *clear_streak = 0u;
+        return 0u;
+    }
+    /* Primary is clean while other still holds old Q-Menu frame: debounce cleanly. */
+    u8 thresh = is_swap_hook ? 2u : 3u;
+    u8 st = clear_streak ? (u8)(*clear_streak + 1u) : thresh;
+    if (st >= thresh) {
+        if (clear_streak) *clear_streak = 0u;
+        return 0u;
+    }
+    if (clear_streak) *clear_streak = st;
+    return 1u;
+}
+
 static inline u8 gx9_meter_icon(u8 mode)
 {
     return mode == 0 ? HUD_METER_SPOT : mode == 2 ? HUD_METER_CENTER : HUD_METER_MULTI;

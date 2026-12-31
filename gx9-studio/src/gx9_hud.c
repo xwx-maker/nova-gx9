@@ -6,6 +6,7 @@
  *     and Hardware Overlay Plane A (native histogram, spirit level, AF frame) in Live View
  */
 #include "gx9_hud.h"
+#include "gx9_live.h"
 
 #define HUD_W 864u
 #define HUD_H 480u
@@ -205,10 +206,10 @@ static void hud_aa_stroke_rrect(const hud_cv_t *c, int x, int y, int w, int h, i
             int qx = ax - bx;
             int dist_q8;
             if (qx > 0 && qy > 0) {
-                dist_q8 = ((int)hud_isqrt((u32)(qx * qx + qy * qy)) - r2) << 7;
+                dist_q8 = ((int)hud_isqrt((u32)(qx * qx + qy * qy)) - r2) * 128;
             } else {
                 int m = (qx > qy) ? qx : qy;
-                dist_q8 = (m - r2) << 7;
+                dist_q8 = (m - r2) * 128;
             }
             if (dist_q8 < 0) dist_q8 = -dist_q8;
             if (dist_q8 >= outer_q8) continue;
@@ -1007,12 +1008,27 @@ void gx9_hud_render_band(const gx9_hud_state_t *st, u32 ry, u32 rh, u32 *out_buf
     hud_draw_text(&cv, fwm, qs, lx, 124, hud_fit_scale(fwm, qs, 162, 44), 0, c_sub, 1, 0);
 
     const char *wbs = st->wb_str[0] ? st->wb_str : "AWB";
-    hud_draw_wb_stack(&cv, fwm, lx, 158, 46, wbs, c_sub);
+    hud_draw_wb_stack(&cv, fwm, lx, 158, 42, wbs, c_sub);
 
-    /* Compact [IS] stabilization badge (only when stabilizer is ON) */
+    /* Live WB Shift (A/B + G/M) directly below WB: ONLY drawn when non-zero (zero offset = zero residual!) */
+    if (st->wb_ab != 0 || st->wb_gm != 0) {
+        char wbl1[6], wbl2[6];
+        int n_wbl = gx9_wb_shift_fmt(st->wb_ab, st->wb_gm, wbl1, wbl2);
+        for (int li = 0; li < n_wbl; li++) {
+            const char *s = (li == 0) ? wbl1 : wbl2;
+            u32 wcol = (s[0] == 'A') ? HUD_RGBA(248, 186,  96, 250) :
+                       (s[0] == 'B') ? HUD_RGBA(120, 192, 255, 250) :
+                       (s[0] == 'G') ? HUD_RGBA(116, 224, 144, 250) :
+                                       HUD_RGBA(244, 142, 214, 250);
+            int wy = (n_wbl == 1) ? 206 : (201 + li * 16);
+            hud_draw_text(&cv, fwm, s, lx, wy, 128, 0, wcol, 1, 0);
+        }
+    }
+
+    /* Compact [IS] stabilization badge (fixed y=246 so zero jump/overlap with WB shift) */
     if (st->is_stabilized) {
-        hud_aa_stroke_rrect(&cv, 5, 218, 38, 22, 4, 144, HUD_RGBA(255, 255, 255, 108));
-        hud_draw_text(&cv, fwm, "IS", lx, 219, 152, 0, c_sub, 1, 0);
+        hud_aa_stroke_rrect(&cv, 5, 246, 38, 22, 4, 144, HUD_RGBA(255, 255, 255, 108));
+        hud_draw_text(&cv, fwm, "IS", lx, 247, 152, 0, c_sub, 1, 0);
     }
 
     /* 4) Smooth Anti-Aliased Flash Mode Vector Icon (y=302) & Metering Mode Vector Icon (y=366) */

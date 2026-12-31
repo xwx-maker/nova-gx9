@@ -374,7 +374,9 @@ static volatile u32    g_last_hud_swap_tick;
 static volatile u32    g_vis_masked_cnt;
 static volatile u8     g_hud_native_modal;
 static volatile u8     g_hud_qmenu_req;
+static volatile u8     g_hud_modal_clear_streak;
 static volatile u32    g_hud_qmenu_tick;
+static volatile u32    g_hud_front_sig;
 static volatile u32    g_level_poll_tick;
 static volatile u32    g_last_level_paint_tick;
 static volatile u32    g_last_hud_full_tick;
@@ -817,10 +819,17 @@ void gx9_key_after(u8 *evt)
     if(edge_keys & GX9_K_Q_MENU){
         g_hud_qmenu_tick=sys_ticks();
         g_hud_qmenu_req=(g_hud_qmenu_req==1u||g_hud_native_modal)?2u:1u;
+        g_hud_modal_clear_streak=0u;
         g_hud_native_modal=1u;
     }
-    if(edge_keys & (GX9_K_SHUTTER_HALF|GX9_K_SHUTTER_FULL|GX9_K_PLAY)){
-        g_hud_qmenu_req=0;g_hud_native_modal=0;
+    if(edge_keys & GX9_K_PLAY){
+        g_hud_qmenu_req=0u; g_hud_modal_clear_streak=0u; g_hud_native_modal=0u;
+    } else if(edge_keys & (GX9_K_SHUTTER_HALF|GX9_K_SHUTTER_FULL)){
+        if (g_hud_native_modal || g_hud_qmenu_req) {
+            /* Graceful dismiss: let Q-Menu clear cleanly before Custom HUD paints over it. */
+            g_hud_qmenu_req=2u;
+            g_hud_qmenu_tick=sys_ticks();
+        }
     }
     if (g_hud_native_modal) {
         if (hold_scans && !combo_fired) {
@@ -1937,6 +1946,7 @@ static void gx9_level_record_front(u32 fb, u32 now)
     g_level_front_grid     = g_hud_st.hud_grid;
     g_level_front_r10      = g_hud_st.roll10;
     g_level_front_p10      = g_hud_st.pitch10;
+    g_hud_front_sig        = gx9_hud_state_sig(&g_hud_st);
     g_level_front_ready    = (fb != 0u) ? 1u : 0u;
     g_last_level_paint_tick = now;
 }
@@ -2052,8 +2062,15 @@ static void gx9_hud_refresh_state(void)
     g_hud_st.preserve_fn   = (u8)(g_disp_cur.is_1to1 ? 1u : 0u);
     if (!g_disp_cur.is_1to1) g_hud_st.fn_drawer_open = 0u;
     g_hud_st.is_mf         = 0u;
-    g_hud_st.flash_mode = gx9_flash_icon(*(const volatile u8 *)GX9_HW_FLASH_STAT,
-        *(const volatile u8 *)GX9_ST_FLASH_REMAP, *(const volatile u8 *)GX9_U_FLASH);
+    /* Verified in program.bin @ 0x04018b32 (is_flash_disabled) + 0x04018b54 (get_effective_flash_mode)
+     * and @ 0x0401d568..0x0401d58c + 0x042b0330..0x042b0454 (live WB shift AB/GM at ST_S2+0x490/+0x492). */
+    g_hud_st.flash_mode = gx9_flash_icon_ex(
+        *(const volatile u8 *)GX9_HW_FLASH_STAT,
+        *(const volatile u8 *)GX9_ST_FLASH_REMAP,
+        *(const volatile u8 *)GX9_U_FLASH,
+        *(const volatile u32 *)0x03eaf088u);
+    g_hud_st.wb_ab = gx9_wb_shift_clamp((int)(*(const volatile i16 *)(GX9_ST_S2 + 0x490u)));
+    g_hud_st.wb_gm = gx9_wb_shift_clamp((int)(*(const volatile i16 *)(GX9_ST_S2 + 0x492u)));
     g_hud_st.meter_mode = gx9_meter_icon(*(const volatile u8 *)GX9_ST_S_METER);
     g_hud_st.is_stabilized = 1u;
     g_hud_st.iso_auto      = 0u;
@@ -2354,21 +2371,25 @@ static u8 gx9_detect_qmenu_uc(u32 fb)
     if (fb != GX9_OSD0 && fb != GX9_OSD1) return 0u;
     u32 now = sys_ticks();
     u32 elapsed = now - g_hud_qmenu_tick;
-    if (g_hud_qmenu_req == 1u || (g_hud_qmenu_req == 2u && elapsed < 250u)) {
+    /* Hold yield unconditionally only during initial open-animation grace window (<400ms). */
+    if (g_hud_qmenu_req == 1u && elapsed < 400u) {
         return 1u;
     }
-    u32 hits[2] = { 0u, 0u };
-    for (unsigned z = 0u; z < 2u; ++z) {
-        u32 y0 = z ? 344u : 86u;
-        u32 y1 = z ? 418u : 298u;
-        u32 ys = z ? 22u  : 26u;
-        u32 x0 = z ? 160u : 140u;
+    /* Scan 3 zones: [0]=Preset Q-Menu upper grid (y=86..298),
+     * [1]=Lower strip (y=344..418), [2]=Custom Q-Menu top bar (y=50..78, empty in stock Live View). */
+    u32 hits[3] = { 0u, 0u, 0u };
+    for (unsigned z = 0u; z < 3u; ++z) {
+        u32 y0 = (z == 0u) ? 86u  : ((z == 1u) ? 344u : 50u);
+        u32 y1 = (z == 0u) ? 298u : ((z == 1u) ? 418u : 78u);
+        u32 ys = (z == 0u) ? 26u  : ((z == 1u) ? 22u  : 14u);
+        u32 x0 = (z == 0u) ? 140u : ((z == 1u) ? 160u : 120u);
+        u32 x1 = (z == 2u) ? 740u : 700u;
         for (u32 y = y0; y <= y1; y += ys) {
             u32 py = g_disp_cur.dst_oy + (y * g_disp_cur.dst_h) / UI_SCR_H;
             if (py >= g_disp_cur.h) continue;
             const volatile u32 *row = (const volatile u32 *)
                 ((fb | GX9_OSD_UNCACHED_BIT) + py * g_disp_cur.stride_b);
-            for (u32 x = x0; x <= 700u; x += 40u) {
+            for (u32 x = x0; x <= x1; x += 40u) {
                 u32 px = g_disp_cur.dst_ox + (x * g_disp_cur.dst_w) / UI_SCR_W;
                 if (px >= g_disp_cur.w) continue;
                 u32 p = row[px], a = p & 255u;
@@ -2379,15 +2400,20 @@ static u8 gx9_detect_qmenu_uc(u32 fb)
             }
         }
     }
-    /* Clear press request after timeout, or once a closing Q.MENU press clears the native overlay. */
-    if (g_hud_qmenu_req && (elapsed >= 1500u ||
-        (g_hud_qmenu_req == 2u && hits[1] < 6u && hits[0] < 8u))) {
-        g_hud_qmenu_req = 0u;
+    u32 upper_eff = (hits[0] >= hits[2]) ? hits[0] : hits[2];
+    u8 panel_present = (hits[1] >= 6u || upper_eff >= 8u) ? 1u : 0u;
+    /* Clear press request after timeout, or once native Q-Menu pixels have cleanly disappeared. */
+    if (g_hud_qmenu_req) {
+        if ((g_hud_qmenu_req == 2u && !panel_present) ||
+            (g_hud_qmenu_req == 1u && elapsed >= 400u && !panel_present) ||
+            elapsed >= 1500u) {
+            g_hud_qmenu_req = 0u;
+        }
     }
-    if ((g_hud_native_modal || g_hud_qmenu_req == 2u) && (hits[1] >= 6u || hits[0] >= 8u)) {
+    if ((g_hud_native_modal || g_hud_qmenu_req == 2u) && panel_present) {
         return 1u;
     }
-    return gx9_qmenu_visible(hits[0], hits[1], (u8)(g_hud_qmenu_req == 1u));
+    return gx9_qmenu_visible(upper_eff, hits[1], (u8)(g_hud_qmenu_req == 1u));
 }
 
 static void gx9_paint_custom_hud_target_locked(u32 target_fb)
@@ -2439,6 +2465,23 @@ static void gx9_paint_custom_hud_target_locked(u32 target_fb)
             ly += run;
         }
     }
+}
+
+static u8 gx9_update_qmenu_modal_uc(u32 primary_fb, u32 other_fb, int is_swap_hook)
+{
+    u8 prev = g_hud_native_modal;
+    u8 d_pri = gx9_detect_qmenu_uc(primary_fb);
+    u8 d_oth = 0u;
+    if (!d_pri && (other_fb == GX9_OSD0 || other_fb == GX9_OSD1) && other_fb != primary_fb) {
+        if (prev || !is_swap_hook) {
+            d_oth = gx9_detect_qmenu_uc(other_fb);
+        }
+    }
+    u8 streak = g_hud_modal_clear_streak;
+    u8 next = gx9_qmenu_modal_step(prev, d_pri, d_oth, is_swap_hook, &streak);
+    g_hud_modal_clear_streak = streak;
+    g_hud_native_modal = next;
+    return next;
 }
 
 static void gx9_paint_level_axis_locked(u32 target_fb, const u32 rect[4])
@@ -2846,8 +2889,8 @@ void gx9_hud_before(void)
         u32 front = (*(const volatile u32 *)GX9_VOU_DISP_GEOM) & ~0xf0000000u;
         u32 incoming = (front == GX9_OSD0) ? GX9_OSD1 : ((front == GX9_OSD1) ? GX9_OSD0 : 0u);
         if (incoming != 0u) {
-            g_hud_native_modal = gx9_detect_qmenu_uc(incoming);
-            g_hud_st.fn_drawer_open = g_disp_cur.is_1to1 ? gx9_detect_native_fn_drawer_uc(incoming) : 0u;
+            gx9_update_qmenu_modal_uc(incoming, front, 1);
+            g_hud_st.fn_drawer_open = (!g_hud_native_modal && g_disp_cur.is_1to1) ? gx9_detect_native_fn_drawer_uc(incoming) : 0u;
         }
         return;
     }
@@ -2910,10 +2953,11 @@ void gx9_hud_before(void)
      * Yield 100% if Q.MENU / native modal is open; else detect expanded Fn drawer and blit atomically! */
     if (g_prefs.custom_hud_on) {
         g_ui_draw_lock = 1u;
+        u8 was_modal = g_hud_native_modal;
         if (incoming != 0u) {
-            g_hud_native_modal = gx9_detect_qmenu_uc(incoming);
+            gx9_update_qmenu_modal_uc(incoming, front, 1);
         }
-        if (g_hud_native_modal) {
+        if (g_hud_native_modal || g_hud_qmenu_req == 1u) {
             gx9_level_invalidate_front();
             g_last_hud_swap_tick = sys_ticks();
             g_ui_draw_lock = 0u;
@@ -2921,6 +2965,11 @@ void gx9_hud_before(void)
             return;
         }
         u32 now = sys_ticks();
+        if (was_modal) {
+            /* Q-Menu just closed: refresh Flash / WB Shift / WB Mode immediately before frame 0! */
+            gx9_hud_refresh_state();
+            g_last_hud_full_tick = now ? now : 1u;
+        }
         if (incoming != 0u) {
             g_hud_st.fn_drawer_open = g_disp_cur.is_1to1 ? gx9_detect_native_fn_drawer_uc(incoming) : 0u;
         }
@@ -6296,12 +6345,18 @@ static int gx9_ldr_step(void)
         if (gx9_st_plain_liveview()) {
             u32 front = (*(const volatile u32 *)GX9_VOU_DISP_GEOM) & ~0xf0000000u;
             if (front == GX9_OSD0 || front == GX9_OSD1) {
+                u32 other = (front == GX9_OSD0) ? GX9_OSD1 : GX9_OSD0;
                 g_ui_draw_lock = 1u;
                 gx9_get_disp_geom(&g_disp_cur);
-                g_hud_native_modal = gx9_detect_qmenu_uc(front);
+                u8 was_modal = g_hud_native_modal;
+                gx9_update_qmenu_modal_uc(front, other, 0);
                 if (g_hud_native_modal || g_hud_qmenu_req == 1u) {
                     gx9_level_invalidate_front();
                 } else {
+                    if (was_modal) {
+                        gx9_hud_refresh_state();
+                        g_last_hud_full_tick = now ? now : 1u;
+                    }
                     g_hud_st.fn_drawer_open = g_disp_cur.is_1to1 ? gx9_detect_native_fn_drawer_uc(front) : 0u;
                     int need_full = (!g_level_front_ready ||
                                      front != g_level_front_fb ||
@@ -6309,6 +6364,7 @@ static int gx9_ldr_step(void)
                                      g_hud_st.level_ori      != g_level_front_ori ||
                                      g_hud_st.fn_drawer_open != g_level_front_fn ||
                                      g_hud_st.hud_grid       != g_level_front_grid ||
+                                     gx9_hud_state_sig(&g_hud_st) != g_hud_front_sig ||
                                      (now - g_last_hud_swap_tick) >= 120u) ? 1 : 0;
                     if (need_full) {
                         gx9_paint_custom_hud_target_locked(front);

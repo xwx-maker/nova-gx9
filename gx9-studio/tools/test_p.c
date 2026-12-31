@@ -14,6 +14,9 @@
 #include "../src/gx9_grain.c"
 #include "../src/gx9_diffuse.h"
 #include "../src/gx9_burst.h"
+#include "../src/gx9_live.h"
+#include "../src/gx9_hud.c"
+#include "../src/gx9_ui.c"
 
 /* ---- Synthetic image generator & independent reference renderer ---- */
 static void fill_scene(u8 *y, u8 *c, u32 w, u32 h, u32 stride, u32 tag)
@@ -541,12 +544,158 @@ static void test_p1_shutter_hold_and_skip_reasons(void)
     assert(m.last_skip_reason == GX9_SKIP_ALT_23C && m.armed == 1u && m.disarm_pending == 1u);
 }
 
+static void test_p4_flash_and_wb_shift(void)
+{
+    /* 1. Firmware-exact flash state mapping (0x04018b32 + 0x04018b54) */
+    assert(gx9_flash_icon_ex(0u, 0u, 2u, 0u) == HUD_FLASH_OFF);          /* closed pop-up */
+    assert(gx9_flash_icon_ex(4u, 0u, 2u, 1u << 20) == HUD_FLASH_OFF);    /* Silent/E-shutter inhibit */
+    assert(gx9_flash_icon_ex(4u, 0u, 0u, 1u << 20) == HUD_FLASH_OFF);    /* AUTO inhibited -> OFF */
+    assert(gx9_flash_icon_ex(4u, 0u, 5u, 1u << 20) == HUD_FLASH_OFF);    /* SLOW inhibited -> OFF */
+    assert(gx9_flash_icon_ex(4u, 0u, 0u, 0u) == HUD_FLASH_AUTO);
+    assert(gx9_flash_icon_ex(4u, 0u, 1u, 0u) == HUD_FLASH_AUTO);
+    assert(gx9_flash_icon_ex(4u, 0u, 2u, 0u) == HUD_FLASH_ON);
+    assert(gx9_flash_icon_ex(4u, 0u, 3u, 0u) == HUD_FLASH_ON);
+    assert(gx9_flash_icon_ex(4u, 0u, 4u, 0u) == HUD_FLASH_SLOW);
+    assert(gx9_flash_icon_ex(4u, 0u, 5u, 0u) == HUD_FLASH_SLOW);
+    assert(gx9_flash_icon_ex(4u, 0u, 6u, 0u) == HUD_FLASH_OFF);          /* Forced OFF */
+    assert(gx9_flash_icon_ex(4u, 1u, 2u, 0u) == HUD_FLASH_AUTO);         /* Remap table */
+    assert(gx9_flash_icon_ex(4u, 1u, 5u, 0u) == HUD_FLASH_AUTO);
+
+    /* 2. WB Shift clamp & formatting (ST_S2+0x490/+0x492: A>0/B<0, G>0/M<0, -9..+9) */
+    assert(gx9_wb_shift_clamp(0) == 0);
+    assert(gx9_wb_shift_clamp(9) == 9 && gx9_wb_shift_clamp(-9) == -9);
+    assert(gx9_wb_shift_clamp(10) == 0 && gx9_wb_shift_clamp(-10) == 0);
+    assert(gx9_wb_shift_clamp(32767) == 0 && gx9_wb_shift_clamp(-32768) == 0);
+
+    char l1[6], l2[6];
+    assert(gx9_wb_shift_fmt(0, 0, l1, l2) == 0 && l1[0] == '\0' && l2[0] == '\0');
+    assert(gx9_wb_shift_fmt(3, 0, l1, l2) == 1 && strcmp(l1, "A3") == 0 && l2[0] == '\0');
+    assert(gx9_wb_shift_fmt(-5, 0, l1, l2) == 1 && strcmp(l1, "B5") == 0 && l2[0] == '\0');
+    assert(gx9_wb_shift_fmt(0, 2, l1, l2) == 1 && strcmp(l1, "G2") == 0 && l2[0] == '\0');
+    assert(gx9_wb_shift_fmt(0, -7, l1, l2) == 1 && strcmp(l1, "M7") == 0 && l2[0] == '\0');
+    assert(gx9_wb_shift_fmt(4, -3, l1, l2) == 2 && strcmp(l1, "A4") == 0 && strcmp(l2, "M3") == 0);
+    assert(gx9_wb_shift_fmt(-9, 9, l1, l2) == 2 && strcmp(l1, "B9") == 0 && strcmp(l2, "G9") == 0);
+
+    /* 3. HUD state digest changes on flash / WB shift / WB mode edits */
+    gx9_hud_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.lut_enabled = 1u; st.bat_pct = 80u; st.mode_kind = HUD_MODE_A;
+    st.is_stabilized = 1u; st.preserve_fn = 1u; st.shots_left = 420u;
+    strcpy(st.mode_str, "A"); strcpy(st.af_str, "AFS"); strcpy(st.wb_str, "AWB");
+    u32 sig0 = gx9_hud_state_sig(&st);
+    st.flash_mode = HUD_FLASH_ON;
+    u32 sig1 = gx9_hud_state_sig(&st);
+    assert(sig1 != sig0);
+    st.wb_ab = 3;
+    u32 sig2 = gx9_hud_state_sig(&st);
+    assert(sig2 != sig1);
+    st.wb_gm = -2;
+    u32 sig3 = gx9_hud_state_sig(&st);
+    assert(sig3 != sig2);
+
+    /* 4. Pixel-level verification with real NOVAUI.BIN fonts (zero WB residual & distinct flash icons) */
+    FILE *fu = fopen("out/NOVAUI.BIN", "rb");
+    u8 *ui_blob = NULL;
+    if (fu) {
+        fseek(fu, 0, SEEK_END);
+        long sz = ftell(fu);
+        fseek(fu, 0, SEEK_SET);
+        if (sz > 100 && sz <= (long)NOVAUI_MAX_SZ) {
+            ui_blob = malloc((size_t)sz);
+            if (ui_blob && fread(ui_blob, 1, (size_t)sz, fu) == (size_t)sz) {
+                gx9_ui_init_assets(ui_blob, (u32)sz);
+                gx9_hud_set_fonts(gx9_ui_get_font_v2(0), gx9_ui_get_font_v2(1), gx9_ui_get_font_wm());
+            }
+        }
+        fclose(fu);
+    }
+    assert(ui_blob != NULL);
+
+    u32 *fb = calloc(864u * 480u, 4u);
+    assert(fb != NULL);
+    st.wb_ab = 0; st.wb_gm = 0;
+    gx9_hud_render_full(&st, fb);
+    /* Zero-offset WB shift: y=200..236 in left bar must be pure jet black (0x000000ff), zero residual! */
+    int non_black_zero = 0;
+    for (u32 y = 200u; y <= 236u; y++)
+        for (u32 x = 4u; x <= 44u; x++)
+            if (fb[y * 864u + x] != 0x000000ffu) non_black_zero++;
+    assert(non_black_zero == 0);
+
+    /* Non-zero WB shift (A4 / M3): both lines render crisply in y=200..215 and y=216..236 */
+    st.wb_ab = 4; st.wb_gm = -3;
+    gx9_hud_render_full(&st, fb);
+    int px_l1 = 0, px_l2 = 0;
+    for (u32 y = 200u; y <= 215u; y++)
+        for (u32 x = 4u; x <= 44u; x++)
+            if (fb[y * 864u + x] != 0x000000ffu) px_l1++;
+    for (u32 y = 216u; y <= 236u; y++)
+        for (u32 x = 4u; x <= 44u; x++)
+            if (fb[y * 864u + x] != 0x000000ffu) px_l2++;
+    assert(px_l1 >= 20 && px_l2 >= 20);
+
+    /* Return to zero offset -> zero residual again */
+    st.wb_ab = 0; st.wb_gm = 0;
+    gx9_hud_render_full(&st, fb);
+    non_black_zero = 0;
+    for (u32 y = 200u; y <= 236u; y++)
+        for (u32 x = 4u; x <= 44u; x++)
+            if (fb[y * 864u + x] != 0x000000ffu) non_black_zero++;
+    assert(non_black_zero == 0);
+
+    /* All 4 flash modes produce distinct pixel hashes in flash icon region (x=4..44, y=288..318) */
+    u32 fhash[4] = { 0u, 0u, 0u, 0u };
+    for (u8 fm = 0u; fm < 4u; fm++) {
+        st.flash_mode = fm;
+        gx9_hud_render_full(&st, fb);
+        u32 h = 2166136261u;
+        for (u32 y = 288u; y <= 318u; y++)
+            for (u32 x = 4u; x <= 44u; x++) {
+                h ^= fb[y * 864u + x];
+                h *= 16777619u;
+            }
+        fhash[fm] = h;
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = i + 1; j < 4; j++)
+            assert(fhash[i] != fhash[j]);
+
+    free(fb);
+    gx9_hud_set_fonts(NULL, NULL, NULL);
+    free(ui_blob);
+}
+
+static void test_p6_qmenu_dual_buffer_and_zones(void)
+{
+    u8 streak = 0u;
+    /* Plain Live View -> 0 */
+    assert(gx9_qmenu_modal_step(0u, 0u, 0u, 0, &streak) == 0u && streak == 0u);
+    assert(gx9_qmenu_modal_step(0u, 0u, 0u, 1, &streak) == 0u && streak == 0u);
+    /* Touch-open Q-Menu rendered on back buffer before swap -> step hook yields on frame 0! */
+    assert(gx9_qmenu_modal_step(0u, 0u, 1u, 0, &streak) == 1u && streak == 0u);
+    /* Swap hook sees Q-Menu on incoming -> stays 1 */
+    assert(gx9_qmenu_modal_step(1u, 1u, 0u, 1, &streak) == 1u && streak == 0u);
+    /* Exit Q-Menu: primary is clean, other still has stale Q-Menu -> debounces cleanly then exits! */
+    assert(gx9_qmenu_modal_step(1u, 0u, 1u, 1, &streak) == 1u && streak == 1u);
+    assert(gx9_qmenu_modal_step(1u, 0u, 1u, 1, &streak) == 0u && streak == 0u);
+    /* Step hook exit with stale back buffer: debounces 3 ticks (~60ms) then exits (never deadlocks!) */
+    streak = 0u;
+    assert(gx9_qmenu_modal_step(1u, 0u, 1u, 0, &streak) == 1u && streak == 1u);
+    assert(gx9_qmenu_modal_step(1u, 0u, 1u, 0, &streak) == 1u && streak == 2u);
+    assert(gx9_qmenu_modal_step(1u, 0u, 1u, 0, &streak) == 0u && streak == 0u);
+    /* Both buffers clean -> exits immediately! */
+    streak = 0u;
+    assert(gx9_qmenu_modal_step(1u, 0u, 0u, 1, &streak) == 0u && streak == 0u);
+}
+
 int main(void)
 {
     test_p5_stack_full_req();
     test_p5_sequences_and_pixel_match();
     test_p5_stamp_ring_and_worker_busy();
     test_p1_shutter_hold_and_skip_reasons();
-    puts("PASS test_p (P5 + P1 regressions)");
+    test_p4_flash_and_wb_shift();
+    test_p6_qmenu_dual_buffer_and_zones();
+    puts("PASS test_p (P5 + P1 + P4 + P6 regressions)");
     return 0;
 }

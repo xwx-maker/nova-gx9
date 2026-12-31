@@ -77,6 +77,8 @@ typedef struct {
     u8  fn_drawer_open; /* 1 = native Fn4..Fn8 / right touch drawer expanded -> yield x=708..863 across y=0..479! */
     u8  level_ori;      /* EXIF orientation for HUD level: 1=land, 3=land180, 6=port CW, 8=port CCW */
     u8  hud_grid;       /* HUD_GRID_* composition grid overlay */
+    i8  wb_ab;          /* Live WB shift A/B (-9..+9: >0=A Amber, <0=B Blue, 0=none) */
+    i8  wb_gm;          /* Live WB shift G/M (-9..+9: >0=G Green, <0=M Magenta, 0=none) */
     u32 shots_left;     /* remaining shots (9999 = "9999+") */
     char mode_str[4];   /* "A", "M", "S", "P", "C", "iA" */
     char af_str[6];     /* "AFS", "AFF", "AFC", "MF" */
