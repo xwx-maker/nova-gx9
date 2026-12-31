@@ -37,8 +37,17 @@ int main(void){
  g_hud_native_modal=0;
  memset(lcd[345],255,60*sizeof lcd[0]);assert(!gx9_detect_qmenu_uc(GX9_OSD0));
  memset(lcd[120],255,90*sizeof lcd[0]);assert(gx9_detect_qmenu_uc(GX9_OSD0));
+ /* Dark translucent/opaque Q-Menu backdrop (0x080808ff) + inter-column narrow white tiles (sparse.c):
+  * must hold yield continuously beyond 400ms and >8s (0..12000ms) and trigger on touch-open too! */
+ memset(lcd,0,sizeof lcd);
+ g_hud_qmenu_req=g_hud_native_modal=1;g_hud_qmenu_tick=0;
+ for(int y=86;y<299;y+=26)for(int j=0;j<12;j++)for(int x=140;x<701;x++)lcd[y+j][x]=0x080808ffu;
+ for(int x=181;x<700;x+=40)for(int y=344;y<420;y++)for(int i=0;i<18;i++)lcd[y][x+i]=0xffffffffu;
+ for(u32 t=0;t<=12000;t+=20){fake_ticks=t;assert(gx9_detect_qmenu_uc(GX9_OSD0)==1u);}
+ g_hud_qmenu_req=0;g_hud_native_modal=0;
+ assert(gx9_detect_qmenu_uc(GX9_OSD0)==1u);
 }
 ''')
 subprocess.run('clang -O2 -DGX9_HOST_TEST -fsanitize=address,undefined -Isdk -Isrc out/review_q.c -o out/review_q'.split(),check=True)
 subprocess.run(['out/review_q'],check=True)
-print('PASS Q transition, sustained menu, second press, clear, dial-only and panel cases')
+print('PASS Q transition, sustained menu, dark+sparse 12s, second press, clear, dial-only and panel cases')

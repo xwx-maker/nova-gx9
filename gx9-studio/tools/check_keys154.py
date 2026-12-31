@@ -104,6 +104,16 @@ int main(){
  fill_rows(345,405,160,700,0x505050d0u);
  assert(gx9_detect_qmenu_uc(GX9_OSD0)==1u);
 
- puts("PASS DISP/Fn1/AF_AE_LOCK shortcuts + 3-zone Q-Menu 8s + graceful shutter/PLAY/non-Q release");
+ /* Dark backdrop (0x080808ff) + inter-column sparse white lower tiles across 0..12000ms (>8s) */
+ memset(lcd,0,sizeof lcd);
+ clk=20000;feed(GX9_K_Q_MENU);feed(0);
+ for(int y=86;y<299;y+=26)for(int j=0;j<12;j++)for(int x=140;x<701;x++)lcd[y+j][x]=0x080808ffu;
+ for(int x=181;x<700;x+=40)for(int y=344;y<420;y++)for(int i=0;i<18;i++)lcd[y][x+i]=0xffffffffu;
+ for(u32 dt=0;dt<=12000;dt+=200){clk=20000+dt;assert(gx9_detect_qmenu_uc(GX9_OSD0)==1u);}
+ feed(GX9_K_Q_MENU);feed(0);assert(g_hud_qmenu_req==2u && gx9_detect_qmenu_uc(GX9_OSD0)==1u);
+ memset(lcd,0,sizeof lcd);g_hud_native_modal=gx9_detect_qmenu_uc(GX9_OSD0);
+ assert(!g_hud_native_modal && !g_hud_qmenu_req);
+
+ puts("PASS DISP/Fn1/AF_AE_LOCK shortcuts + 3-zone Q-Menu 8s + dark/sparse 12s + graceful shutter/PLAY/non-Q release");
 }
 ''')

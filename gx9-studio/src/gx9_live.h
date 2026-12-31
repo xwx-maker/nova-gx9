@@ -49,14 +49,48 @@ static inline u8 gx9_flash_icon(u8 hw, u8 remap, u8 mode)
     return mode < 2 ? HUD_FLASH_AUTO : mode < 4 ? HUD_FLASH_ON : HUD_FLASH_SLOW;
 }
 
-/* Full firmware flash state mapper matching 0x04018b32 (is_flash_disabled) + 0x04018b54:
- *   - u_flags88 bit 20 (0x03eaf088): Silent Mode / Electronic Shutter / Flash-inhibited -> OFF.
- *   - hw bit 2 (0x0612b127): pop-up / hotshoe flash physically ready.
- *   - remap (0x0613b584) + u_mode (0x03eaf074): effective AUTO / ON / SLOW / OFF. */
+/* Full firmware flash state mapper matching 0x04018b32 (is_flash_disabled) + 0x04018b54 (legacy helper). */
 static inline u8 gx9_flash_icon_ex(u8 hw, u8 remap, u8 u_mode, u32 u_flags88)
 {
     if ((u_flags88 & (1u << 20)) != 0u) return HUD_FLASH_OFF;
     return gx9_flash_icon(hw, remap, u_mode);
+}
+
+/* Exact GX9 v1.5 OEM Live View flash icon selector:
+ *   - program.bin @ 0x0426b672 / 0x0426b6ea / 0x0401d518..0x0401d548:
+ *     reads physical pop-up switch (0x0414a62e: ST_KS_EVT+0x30 bits 18..19) & hotshoe (0x04142f00: bit 20),
+ *     checks recording (0x041a7d1c) & inhibit (0x0613b661==2), writes live icon code to ST_S2+0x480 (0x06138110).
+ *   - postboot1.bin @ 0x048a87fe (called from 0x048ad5d4) + table 0x04a8d66a + red-eye helper 0x048a87c2:
+ *     reads *(u8 *)(0x07fd3ca0+0x490) == *(u8 *)0x06138110 & recording (+0x531 == ST_S2+0x521):
+ *       recording != 0 or code in {4, 5} -> 0x1808 (HUD_FLASH_OFF)
+ *       code in {0, 1, 9, 16}            -> 0x1790 / 0x1791 (HUD_FLASH_AUTO)
+ *       code in {2, 6, 7, 15}            -> 0x1792 / 0x1793 (HUD_FLASH_ON)
+ *       code in {3, 8, 10, 14}           -> 0x1794 / 0x1795 (HUD_FLASH_SLOW)
+ *       unknown                          -> HUD_FLASH_OFF (fail-safe) */
+static inline u8 gx9_flash_icon_oem(u8 s2_flash_code, u8 recording)
+{
+    if (recording) return HUD_FLASH_OFF;
+    switch (s2_flash_code) {
+    case 0u:
+    case 1u:
+    case 9u:
+    case 16u:
+        return HUD_FLASH_AUTO;
+    case 2u:
+    case 6u:
+    case 7u:
+    case 15u:
+        return HUD_FLASH_ON;
+    case 3u:
+    case 8u:
+    case 10u:
+    case 14u:
+        return HUD_FLASH_SLOW;
+    case 4u:
+    case 5u:
+    default:
+        return HUD_FLASH_OFF;
+    }
 }
 
 /* Clamp live WB shift from GX9_ST_S2+0x490/+0x492 (valid OEM range -9..+9; sentinel/garbage -> 0). */

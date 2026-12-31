@@ -651,6 +651,23 @@ static void test_p4_flash_and_wb_shift(void)
     assert(gx9_flash_icon_ex(4u, 1u, 2u, 0u) == HUD_FLASH_AUTO);         /* Remap table */
     assert(gx9_flash_icon_ex(4u, 1u, 5u, 0u) == HUD_FLASH_AUTO);
 
+    /* 1b. Exact GX9 v1.5 OEM ST_S2+0x480 (0x06138110) icon mapping (0x048a87fe -> table 0x04a8d66a) */
+    assert(gx9_flash_icon_oem(0u,  0u) == HUD_FLASH_AUTO);
+    assert(gx9_flash_icon_oem(1u,  0u) == HUD_FLASH_AUTO);
+    assert(gx9_flash_icon_oem(9u,  0u) == HUD_FLASH_AUTO);
+    assert(gx9_flash_icon_oem(16u, 0u) == HUD_FLASH_AUTO);
+    assert(gx9_flash_icon_oem(2u,  0u) == HUD_FLASH_ON);
+    assert(gx9_flash_icon_oem(6u,  0u) == HUD_FLASH_ON);
+    assert(gx9_flash_icon_oem(7u,  0u) == HUD_FLASH_ON);
+    assert(gx9_flash_icon_oem(15u, 0u) == HUD_FLASH_ON);
+    assert(gx9_flash_icon_oem(3u,  0u) == HUD_FLASH_SLOW);
+    assert(gx9_flash_icon_oem(8u,  0u) == HUD_FLASH_SLOW);
+    assert(gx9_flash_icon_oem(10u, 0u) == HUD_FLASH_SLOW);
+    assert(gx9_flash_icon_oem(14u, 0u) == HUD_FLASH_SLOW);
+    assert(gx9_flash_icon_oem(4u,  0u) == HUD_FLASH_OFF);
+    assert(gx9_flash_icon_oem(5u,  0u) == HUD_FLASH_OFF);
+    assert(gx9_flash_icon_oem(2u,  1u) == HUD_FLASH_OFF); /* Recording forces OFF */
+
     /* 2. WB Shift clamp & formatting (ST_S2+0x490/+0x492: A>0/B<0, G>0/M<0, -9..+9) */
     assert(gx9_wb_shift_clamp(0) == 0);
     assert(gx9_wb_shift_clamp(9) == 9 && gx9_wb_shift_clamp(-9) == -9);
@@ -884,23 +901,26 @@ static void test_p2_bottom_swipe_and_2d_level(void)
                 }
             }
 
-            /* Verify 2D spirit level NEVER false-triggers Q-Menu detector! */
+            /* Verify 2D spirit level NEVER false-triggers Q-Menu detector (dense x+=12, a>=72)! */
             u32 h0 = 0u, h1 = 0u, h2 = 0u;
-            for (u32 y = 86u; y <= 298u; y += 26u)
-                for (u32 x = 140u; x <= 700u; x += 40u) {
-                    u32 p = fb_full[y * 864u + x];
-                    if ((p & 255u) >= 72u && ((p >> 24) >= 20u || ((p >> 16) & 255u) >= 20u || ((p >> 8) & 255u) >= 20u)) h0++;
-                }
-            for (u32 y = 344u; y <= 418u; y += 22u)
-                for (u32 x = 160u; x <= 700u; x += 40u) {
-                    u32 p = fb_full[y * 864u + x];
-                    if ((p & 255u) >= 72u && ((p >> 24) >= 20u || ((p >> 16) & 255u) >= 20u || ((p >> 8) & 255u) >= 20u)) h1++;
-                }
-            for (u32 y = 50u; y <= 78u; y += 14u)
-                for (u32 x = 120u; x <= 740u; x += 40u) {
-                    u32 p = fb_full[y * 864u + x];
-                    if ((p & 255u) >= 72u && ((p >> 24) >= 20u || ((p >> 16) & 255u) >= 20u || ((p >> 8) & 255u) >= 20u)) h2++;
-                }
+            for (u32 y = 86u; y <= 298u; y += 13u) {
+                u32 rh = 0u;
+                for (u32 x = 140u; x <= 700u; x += 12u)
+                    if ((fb_full[y * 864u + x] & 255u) >= 72u) rh++;
+                h0 += (rh * 3u + 5u) / 10u;
+            }
+            for (u32 y = 344u; y <= 418u; y += 14u) {
+                u32 rh = 0u;
+                for (u32 x = 160u; x <= 700u; x += 12u)
+                    if ((fb_full[y * 864u + x] & 255u) >= 72u) rh++;
+                h1 += (rh * 3u + 5u) / 10u;
+            }
+            for (u32 y = 50u; y <= 78u; y += 14u) {
+                u32 rh = 0u;
+                for (u32 x = 120u; x <= 740u; x += 12u)
+                    if ((fb_full[y * 864u + x] & 255u) >= 72u) rh++;
+                h2 += (rh * 3u + 5u) / 10u;
+            }
             u32 ueff = (h0 >= h2) ? h0 : h2;
             assert(gx9_qmenu_visible(ueff, h1, 0u) == 0u);
             assert(h1 == 0u && h2 == 0u && h0 < 8u);

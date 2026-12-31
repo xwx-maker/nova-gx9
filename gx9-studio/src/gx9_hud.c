@@ -820,27 +820,25 @@ static void hud_sincos_deg10(int deg10, int *sin_q8, int *cos_q8)
     *cos_q8 = c;
 }
 
-/* Minimalist 2D Spirit Level (Simultaneous Roll + Pitch + Clear Level-Lock Indicator, All 4 Orientations) */
+/* Leica-Style Minimalist 2D Spirit Level (Crisp White Lines, Separated Roll & Pitch, Green When Level, All 4 Orientations) */
 static void hud_draw_spirit_level_2d(const hud_cv_t *c, const gx9_hud_state_t *st)
 {
     const int cx = 432, cy = 240;
-    if (cy + 68 < c->ry || cy - 68 >= c->ry + c->rh) return;
+    if (cy + 92 < c->ry || cy - 92 >= c->ry + c->rh) return;
 
-    int r_ok    = (st->roll10  >= -5 && st->roll10  <= 5);
-    int p_ok    = (st->pitch10 >= -5 && st->pitch10 <= 5);
-    int both_ok = (r_ok && p_ok);
+    int r_ok = (st->roll10  >= -5 && st->roll10  <= 5);
+    int p_ok = (st->pitch10 >= -5 && st->pitch10 <= 5);
 
     u32 col_green  = HUD_RGBA(48, 209, 88, 255);
-    u32 col_white  = HUD_RGBA(252, 253, 255, 244);
-    u32 col_ref    = HUD_RGBA(252, 253, 255, 164);
-    u32 col_track  = HUD_RGBA(252, 253, 255, 96);
-    u32 col_shadow = HUD_RGBA(0, 0, 0, 140);
+    u32 col_white  = HUD_RGBA(252, 253, 255, 246);
+    u32 col_ref    = HUD_RGBA(252, 253, 255, 196);
+    u32 col_tick   = HUD_RGBA(252, 253, 255, 118);
+    u32 col_shadow = HUD_RGBA(0, 0, 0, 136);
 
-    u32 col_roll   = r_ok    ? col_green : col_white;
-    u32 col_rref   = r_ok    ? col_green : col_ref;
-    u32 col_pitch  = p_ok    ? col_green : col_white;
-    u32 col_ptrack = p_ok    ? HUD_RGBA(48, 209, 88, 168) : col_track;
-    u32 col_ring   = both_ok ? col_green : ((r_ok || p_ok) ? col_white : col_ref);
+    u32 col_roll   = r_ok ? col_green : col_white;
+    u32 col_rref   = r_ok ? col_green : col_ref;
+    u32 col_pitch  = p_ok ? col_green : col_white;
+    u32 col_pref   = p_ok ? col_green : col_ref;
 
     int is_port = (st->level_ori == 6u || st->level_ori == 8u);
     int rs = (st->level_ori == 3u || st->level_ori == 6u) ? -1 : 1;
@@ -853,65 +851,80 @@ static void hud_draw_spirit_level_2d(const hud_cv_t *c, const gx9_hud_state_t *s
     hud_sincos_deg10(r_deg10, &sin_q8, &cos_q8);
 
     if (!is_port) {
-        /* 1) Subtle vertical pitch guide track */
-        hud_fill_rect(c, cx, cy - 46, 1, 29, col_ptrack);
-        hud_fill_rect(c, cx, cy + 18, 1, 29, col_ptrack);
+        /* 1) Fixed Leica outer horizontal roll reference wings (x = cx +/- 68..102) + inner alignment ticks */
+        hud_fill_rect(c, cx - 102, cy + 2, 35, 1, col_shadow);
+        hud_fill_rect(c, cx + 68,  cy + 2, 35, 1, col_shadow);
+        hud_fill_rect(c, cx - 102, cy,     35, 2, col_rref);
+        hud_fill_rect(c, cx + 68,  cy,     35, 2, col_rref);
+        hud_fill_rect(c, cx - 68,  cy - 3, 1,  8, col_rref);
+        hud_fill_rect(c, cx + 68,  cy - 3, 1,  8, col_rref);
 
-        /* 2) Fixed outer horizontal reference wings (roll=0 reference) */
-        hud_fill_rect(c, cx - 72, cy + 1, 22, 1, col_shadow);
-        hud_fill_rect(c, cx + 51, cy + 1, 22, 1, col_shadow);
-        hud_fill_rect(c, cx - 72, cy,     22, 1, col_rref);
-        hud_fill_rect(c, cx + 51, cy,     22, 1, col_rref);
-
-        /* 3) Rotating roll horizon wings (aspect-corrected 6:5 X stretch, central gap around ring) */
+        /* 2) Rotating Leica roll horizon wings (aspect-corrected 6:5 X stretch, central gap keeps pitch separate) */
         int dx0 = (20 * cos_q8 * 6) / (256 * 5);
         int dy0 = (20 * sin_q8) / 256;
-        int dx1 = (38 * cos_q8 * 6) / (256 * 5);
-        int dy1 = (38 * sin_q8) / 256;
-        hud_aa_line(c, cx - dx1, cy - dy1 + 1, cx - dx0, cy - dy0 + 1, 176, col_shadow);
-        hud_aa_line(c, cx + dx0, cy + dy0 + 1, cx + dx1, cy + dy1 + 1, 176, col_shadow);
-        hud_aa_line(c, cx - dx1, cy - dy1,     cx - dx0, cy - dy0,     176, col_roll);
-        hud_aa_line(c, cx + dx0, cy + dy0,     cx + dx1, cy + dy1,     176, col_roll);
-
-        /* 4) Center target ring (+ subtle outer lock halo when BOTH axes are level!) */
-        if (both_ok) hud_aa_ring(c, cx, cy, 21, 17, HUD_RGBA(48, 209, 88, 156));
-        hud_aa_ring(c, cx, cy, 16, 13, col_ring);
-
-        /* 5) Live pitch indicator bubble + fine horizontal bar */
-        int py_off = p_ok ? 0 : (ps * hud_level_offset(st->pitch10, 40));
-        if (!p_ok) {
-            hud_fill_rect(c, cx - 12, cy + py_off + 1, 25, 1, col_shadow);
-            hud_fill_rect(c, cx - 12, cy + py_off,     25, 1, col_pitch);
+        int dx1 = (52 * cos_q8 * 6) / (256 * 5);
+        int dy1 = (52 * sin_q8) / 256;
+        if (r_ok) {
+            /* Razor-sharp pixel-exact horizontal lock aligned with outer reference wings */
+            hud_fill_rect(c, cx - 62, cy + 2, 39, 1, col_shadow);
+            hud_fill_rect(c, cx + 24, cy + 2, 39, 1, col_shadow);
+            hud_fill_rect(c, cx - 62, cy,     39, 2, col_roll);
+            hud_fill_rect(c, cx + 24, cy,     39, 2, col_roll);
+        } else {
+            hud_aa_line(c, cx - dx1, cy - dy1 + 1, cx - dx0, cy - dy0 + 1, 168, col_shadow);
+            hud_aa_line(c, cx + dx0, cy + dy0 + 1, cx + dx1, cy + dy1 + 1, 168, col_shadow);
+            hud_aa_line(c, cx - dx1, cy - dy1,     cx - dx0, cy - dy0,     168, col_roll);
+            hud_aa_line(c, cx + dx0, cy + dy0,     cx + dx1, cy + dy1,     168, col_roll);
         }
-        hud_aa_fill_ellipse(c, cx, cy + py_off, 7, 6, col_pitch);
-    } else {
-        /* Portrait (CW ori==6 / CCW ori==8): physical horizon is vertical (Y), pitch is horizontal (X) */
-        hud_fill_rect(c, cx - 54, cy, 34, 1, col_ptrack);
-        hud_fill_rect(c, cx + 21, cy, 34, 1, col_ptrack);
 
-        hud_fill_rect(c, cx + 1, cy - 60, 1, 18, col_shadow);
-        hud_fill_rect(c, cx + 1, cy + 43, 1, 18, col_shadow);
-        hud_fill_rect(c, cx,     cy - 60, 1, 18, col_rref);
-        hud_fill_rect(c, cx,     cy + 43, 1, 18, col_rref);
+        /* 3) Separated central pitch indicator (strictly inside x = cx +/- 18):
+         *    fixed horizon datum ticks + subtle pitch scale marks + crisp moving horizontal pitch line */
+        hud_fill_rect(c, cx - 18, cy - 3, 1, 8, col_pref);
+        hud_fill_rect(c, cx + 18, cy - 3, 1, 8, col_pref);
+        hud_fill_rect(c, cx - 2,  cy - 20, 5, 1, col_tick);
+        hud_fill_rect(c, cx - 2,  cy + 21, 5, 1, col_tick);
+        hud_fill_rect(c, cx - 3,  cy - 40, 7, 1, col_tick);
+        hud_fill_rect(c, cx - 3,  cy + 41, 7, 1, col_tick);
+
+        int py_off = p_ok ? 0 : (ps * hud_level_offset(st->pitch10, 40));
+        hud_fill_rect(c, cx - 14, cy + py_off + 2, 29, 1, col_shadow);
+        hud_fill_rect(c, cx - 14, cy + py_off,     29, 2, col_pitch);
+    } else {
+        /* Portrait (CW ori==6 / CCW ori==8): physical roll horizon is vertical (Y), pitch moves horizontally (X) */
+        hud_fill_rect(c, cx + 2, cy - 86, 1, 29, col_shadow);
+        hud_fill_rect(c, cx + 2, cy + 58, 1, 29, col_shadow);
+        hud_fill_rect(c, cx,     cy - 86, 2, 29, col_rref);
+        hud_fill_rect(c, cx,     cy + 58, 2, 29, col_rref);
+        hud_fill_rect(c, cx - 3, cy - 58, 8, 1,  col_rref);
+        hud_fill_rect(c, cx - 3, cy + 58, 8, 1,  col_rref);
 
         int dx0 = -(18 * sin_q8 * 6) / (256 * 5);
         int dy0 =  (18 * cos_q8) / 256;
-        int dx1 = -(36 * sin_q8 * 6) / (256 * 5);
-        int dy1 =  (36 * cos_q8) / 256;
-        hud_aa_line(c, cx - dx1 + 1, cy - dy1, cx - dx0 + 1, cy - dy0, 176, col_shadow);
-        hud_aa_line(c, cx + dx0 + 1, cy + dy0, cx + dx1 + 1, cy + dy1, 176, col_shadow);
-        hud_aa_line(c, cx - dx1,     cy - dy1, cx - dx0,     cy - dy0, 176, col_roll);
-        hud_aa_line(c, cx + dx0,     cy + dy0, cx + dx1,     cy + dy1, 176, col_roll);
+        int dx1 = -(52 * sin_q8 * 6) / (256 * 5);
+        int dy1 =  (52 * cos_q8) / 256;
+        if (r_ok) {
+            hud_fill_rect(c, cx + 2, cy - 52, 1, 35, col_shadow);
+            hud_fill_rect(c, cx + 2, cy + 18, 1, 35, col_shadow);
+            hud_fill_rect(c, cx,     cy - 52, 2, 35, col_roll);
+            hud_fill_rect(c, cx,     cy + 18, 2, 35, col_roll);
+        } else {
+            hud_aa_line(c, cx - dx1 + 1, cy - dy1, cx - dx0 + 1, cy - dy0, 168, col_shadow);
+            hud_aa_line(c, cx + dx0 + 1, cy + dy0, cx + dx1 + 1, cy + dy1, 168, col_shadow);
+            hud_aa_line(c, cx - dx1,     cy - dy1, cx - dx0,     cy - dy0, 168, col_roll);
+            hud_aa_line(c, cx + dx0,     cy + dy0, cx + dx1,     cy + dy1, 168, col_roll);
+        }
 
-        if (both_ok) hud_aa_ring(c, cx, cy, 21, 17, HUD_RGBA(48, 209, 88, 156));
-        hud_aa_ring(c, cx, cy, 16, 13, col_ring);
+        /* Separated central horizontal pitch indicator (strictly inside y = cy +/- 14) */
+        hud_fill_rect(c, cx - 3,  cy - 15, 8, 1, col_pref);
+        hud_fill_rect(c, cx - 3,  cy + 15, 8, 1, col_pref);
+        hud_fill_rect(c, cx - 24, cy - 2,  1, 5, col_tick);
+        hud_fill_rect(c, cx + 25, cy - 2,  1, 5, col_tick);
+        hud_fill_rect(c, cx - 48, cy - 3,  1, 7, col_tick);
+        hud_fill_rect(c, cx + 49, cy - 3,  1, 7, col_tick);
 
         int px_off = p_ok ? 0 : (ps * hud_level_offset(st->pitch10, 48));
-        if (!p_ok) {
-            hud_fill_rect(c, cx + px_off + 1, cy - 10, 1, 21, col_shadow);
-            hud_fill_rect(c, cx + px_off,     cy - 10, 1, 21, col_pitch);
-        }
-        hud_aa_fill_ellipse(c, cx + px_off, cy, 7, 6, col_pitch);
+        hud_fill_rect(c, cx + px_off + 2, cy - 12, 1, 25, col_shadow);
+        hud_fill_rect(c, cx + px_off,     cy - 12, 2, 25, col_pitch);
     }
 }
 
@@ -1031,9 +1044,9 @@ int gx9_hud_level_axis_rects(const gx9_hud_state_t *st, u32 roll_rect[4], u32 pi
     if (st->level_style == HUD_LEVEL_STYLE_2D) {
         if (roll_rect) {
             if (st->level_ori == 6u || st->level_ori == 8u) {
-                roll_rect[0] = 372u; roll_rect[1] = 174u; roll_rect[2] = 120u; roll_rect[3] = 134u;
+                roll_rect[0] = 376u; roll_rect[1] = 150u; roll_rect[2] = 112u; roll_rect[3] = 180u;
             } else {
-                roll_rect[0] = 354u; roll_rect[1] = 188u; roll_rect[2] = 156u; roll_rect[3] = 106u;
+                roll_rect[0] = 326u; roll_rect[1] = 192u; roll_rect[2] = 212u; roll_rect[3] = 96u;
             }
         }
         return 1;
