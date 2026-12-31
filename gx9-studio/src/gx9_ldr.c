@@ -4923,21 +4923,6 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
         return 1;
     }
 
-    if (hit.kind == UI_HIT_FT_BTN) {
-        if (hit.param == 0u) {
-            g_ui.ft_row = 9u;
-            recipe_save_slot(g_ldr.active_slot);
-            if (gx9_save_cfg_path(CFG_PATH_SD) == 0) set_toast_bi("✓ 质感已保存", "✓ Saved");
-            else set_toast_bi("保存失败 (SD忙)", "Save Failed (SD Busy)");
-        } else {
-            g_ui.ft_row = 10u;
-            texture_reset();
-            gx9_mark_recipe_edited();
-            set_toast_bi("已重置质感", "Texture reset");
-        }
-        *dirty_out = DIRTY_FULL; return 1;
-    }
-
     if (hit.kind == UI_HIT_HSL_BAND) {
         g_ui.hsl_band = hit.param % GX9_HSL_BANDS;
         g_ui.hsl_row  = 0u;
@@ -5786,7 +5771,7 @@ static int gx9_ldr_step(void)
                 dirty = DIRTY_FULL;
             }
 
-        /* === Page 2: FILM FINE-TUNE (胶卷质感: 浓度/对比/饱和/颗粒/光晕/白平衡 + 保存/重置) === */
+        /* === Page 2: FILM FINE-TUNE (胶卷质感: 浓度/对比/饱和/颗粒/光晕/白平衡 + AE锁重置) === */
         } else if (g_ui.page == UI_PAGE_FINETUNE) {
             if (btn_disp) {
                 g_ui.peek ^= 1u; force_clear = 1; dirty = DIRTY_FULL;
@@ -5801,14 +5786,12 @@ static int gx9_ldr_step(void)
                     g_ui.page = UI_PAGE_HOME; dirty = DIRTY_FULL;
                 }
             } else {
-                if (ud) g_ui.ft_row = ((int)g_ui.ft_row + ud + 11) % 11;
-                else if(btn_afae || (btn_set && g_ui.ft_row==10)){
-                    texture_reset();gx9_mark_recipe_edited();set_toast_bi("已重置质感","Texture reset");
-                }else if(btn_set && g_ui.ft_row==9){
-                    recipe_save_slot(g_ldr.active_slot);
-                    if(!gx9_save_cfg_path(CFG_PATH_SD))set_toast_bi("✓ 质感已保存","Saved");
-                    else set_toast_bi("保存失败","Save failed");
-                }else if(adj && g_ui.ft_row>=9) g_ui.ft_row=g_ui.ft_row==9?10:9;
+                if (ud) g_ui.ft_row = ((int)g_ui.ft_row + ud + 9) % 9;
+                else if (btn_afae) {
+                    texture_reset();
+                    gx9_mark_recipe_edited();
+                    set_toast_bi("已重置质感", "Texture reset");
+                }
                 else if(adj || (btn_set && ((g_ui.ft_row>=4 && g_ui.ft_row<=6)||g_ui.ft_row==8))) texture_step(g_ui.ft_row,adj?adj:1);
                 if(ud||adj||btn_set||btn_afae) dirty=DIRTY_FULL;
             }

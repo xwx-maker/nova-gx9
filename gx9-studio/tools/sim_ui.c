@@ -455,7 +455,7 @@ int main(int argc, char **argv)
     unsigned pages[]={UI_PAGE_FINETUNE,UI_PAGE_SHELF,UI_PAGE_PERSONAL,UI_PAGE_ASSIST,UI_PAGE_ADJUST,UI_PAGE_TOOLS};
     for(int i=0;i<6;i++)assert(gx9_ui_hit_test(&st,398+i%3*182,145+i/3*196,&hit)&&hit.kind==UI_HIT_OPEN_PAGE&&hit.param==pages[i]);
     st.page=UI_PAGE_FINETUNE;st.ft_scroll=4;st.ft_row=8;
-    assert(gx9_ui_hit_test(&st,790,350,&hit)&&hit.param==8&&hit.kind==UI_HIT_ROW);st.ft_scroll=0; st.ft_row=0;
+    assert(gx9_ui_hit_test(&st,790,400,&hit)&&hit.param==8&&hit.kind==UI_HIT_ROW);st.ft_scroll=0; st.ft_row=0;
     st.page=UI_PAGE_CAL;
     if (!gx9_ui_hit_test(&st,825,412,&hit)||hit.param!=4||hit.val_pct!=100)return 22;
     if (!gx9_ui_hit_test(&st,406,317,&hit)||hit.param!=23)return 23;
@@ -806,7 +806,11 @@ int main(int argc, char **argv)
     st.prefs.lang = UI_LANG_CN;
     st.page=UI_PAGE_GRID;st.hud_grid=1;st.grid_row=1;render_full(&st,"out/grid.ppm",NULL);st.page=UI_PAGE_ASSIST;st.hud_grid=1;st.hud_level_on=1;
     render_full(&st,"out/assist.ppm",NULL);
-    st.page=UI_PAGE_TOOLS;st.tools_row=0;st.sd_free_mb=117125;st.sd_total_mb=119818;
+    st.page=UI_PAGE_TOOLS;st.tools_row=0;st.sd_free_mb=72;st.sd_total_mb=100;
+    render_full(&st,"out/sd72.ppm",NULL);
+    st.sd_free_mb=20;
+    render_full(&st,"out/sd20.ppm",NULL);
+    st.sd_free_mb=117125;st.sd_total_mb=119818;
     render_full(&st,"out/system.ppm",NULL);st.page=UI_PAGE_BIND;st.bind_map=3;render_full(&st,"out/bind.ppm",NULL);
     static u32 board[864*480],slice[CC_W*16];
     for(int y=0;y<CC_H;y+=16){
@@ -904,7 +908,7 @@ int main(int argc, char **argv)
     render_full(&st,"out/adjust.ppm",live_bg);
     st.page=UI_PAGE_FINETUNE;
     st.ft_row=0;
-    for(int i=0;i<5;i++)if(!gx9_ui_hit_test(&st,620,70+i*65,&hit)||hit.param!=i||hit.kind!=(i<4?UI_HIT_SLIDER:UI_HIT_ROW))return 14;
+    for(int i=0;i<5;i++)if(!gx9_ui_hit_test(&st,620,70+i*78,&hit)||hit.param!=i||hit.kind!=(i<4?UI_HIT_SLIDER:UI_HIT_ROW))return 14;
     st.page=UI_PAGE_COLOR;
     for(int i=0;i<3;i++) if(!gx9_ui_hit_test(&st,152+280*i,230,&hit)||hit.param!=i)return 15;
     st.page=UI_PAGE_STUDIO;

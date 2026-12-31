@@ -135,7 +135,6 @@ enum {
     UI_HIT_SHELF_TAB    = 8u,  /* param = tab index (0..tab_count-1) */
     UI_HIT_SHELF_TILE   = 9u,  /* param = tile index (0..11) */
     UI_HIT_SHELF_PAGE   = 10u, /* param = 0 (prev) / 1 (next) */
-    UI_HIT_FT_BTN       = 11u, /* param = 0 (save) / 1 (reset) */
     UI_HIT_HSL_BAND     = 12u, /* param = 0..7 */
     UI_HIT_PEEK         = 13u, /* toggle live view peek */
     UI_HIT_FAV_TOGGLE   = 14u, /* toggle active film favorite star */

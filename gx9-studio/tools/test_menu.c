@@ -28,9 +28,9 @@ static gx9_ui_hit_t tap(int x, int y, u32 kind, u32 param)
 static void test_rows(u32 page, u32 count)
 {
     ui.page = page;
-    int step = page == UI_PAGE_FINETUNE ? 65 : 78;
+    int step = 78;
     for (u32 top=0; top<=count-5; top++) {
-        int height = page == UI_PAGE_FINETUNE ? 319 : 380;
+        int height = 380;
         gx9_ui_hit_t h = tap(854, 54+top*(height-1)/(count-5), UI_HIT_SCROLL, top);
         gx9_ui_sync_list(&ui, h.param);
         gx9_ui_sync_list(&ui, -1);
@@ -60,22 +60,22 @@ static void test_pixels(void)
     assert(!gx9_ui_hit_test(&ui,100,120,&hit));
     tap(30,23,UI_HIT_BACK,0);
     tap(810,20,UI_HIT_TOGGLE_LUT,0);
-    tap(521,400,UI_HIT_FT_BTN,0);
-    tap(732,400,UI_HIT_FT_BTN,1);
+    tap(521,400,UI_HIT_ROW,4);
+    tap(732,400,UI_HIT_ROW,4);
     for (int v=-4; v<=4; v+=4) {
         gx9_fx.value[FX_DENSITY] = v;
         paint(0,0,864,480);
         assert(frame[120][100] != 0);
-        assert(frame[103][500] == C_CARD && frame[168][500] == C_CARD);
-        assert(frame[233][599] == C_TXT_SUB);
-        assert((frame[233][550] == g_theme_colors[0]) == (v<0));
-        assert((frame[233][650] == g_theme_colors[0]) == (v>0));
+        assert(frame[112][500] == C_CARD && frame[190][500] == C_CARD);
+        assert(frame[268][599] == C_TXT_SUB);
+        assert((frame[268][550] == g_theme_colors[0]) == (v<0));
+        assert((frame[268][650] == g_theme_colors[0]) == (v>0));
         assert(frame[23][746] == C_GREEN);
     }
     /* Same idle strength field: reset 100% is muted, 0% is a change. */
     for (int reset=0; reset<2; reset++) {
         ui.rec.strength = reset ? 100 : 0;
-        paint(730,54,105,59);
+        paint(730,54,105,68);
         int white=0, grey=0;
         for (int y=61;y<103;y++) for (int x=730;x<833;x++) {
             white += frame[y][x]==C_TXT;
@@ -88,7 +88,7 @@ static void test_pixels(void)
     ui.toast_ticks = 5;
     strcpy(ui.toast_msg,"Save failed");
     paint(0,0,864,480);
-    assert(frame[103][460] == g_theme_colors[0] && frame[103][800] != g_theme_colors[0]);
+    assert(frame[112][460] == g_theme_colors[0] && frame[112][800] != g_theme_colors[0]);
     assert(frame[23][746] != C_GREEN);
     ui.toast_ticks = 0;
     ui.page = UI_PAGE_ADJUST;

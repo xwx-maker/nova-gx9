@@ -1106,8 +1106,6 @@ static void draw_toggle(cv_t *cv, int x, int y, int on, u32 accent, int big)
 
 enum {
     LIST_X = 352, LIST_W = 494, LIST_ROWS = 5, LIST_H = 68, LIST_STEP = 78,
-    FT_H = 59, FT_STEP = 65, FT_BUTTON_W = (LIST_W-12)/2,
-    FT_BUTTON_Y = 54+(LIST_ROWS-1)*FT_STEP+FT_H+4
 };
 
 static u32 list_top(u32 row, u32 anchor, u32 count)
@@ -1124,7 +1122,7 @@ static void sync_rows(u32 *row, u32 *anchor, u32 count, int top)
 {
     if (top >= 0 && count > LIST_ROWS) {
         *anchor = (u32)top > count-LIST_ROWS ? count-LIST_ROWS : (u32)top;
-        if (*row < count) { /* Texture Save and Reset stay pinned. */
+        if (*row < count) {
             if (*row < *anchor) *row = *anchor;
             if (*row >= *anchor+LIST_ROWS) *row = *anchor+LIST_ROWS-1;
         }
@@ -1179,7 +1177,9 @@ static void draw_header(cv_t *cv, const gx9_ui_state_t *st, const char *page_tit
     u32 title = scale >= 2 ? 3u : 2u, small = scale >= 1 ? 1u : 0u;
     fill_rect(cv, 0, 0, UI_SCR_W, 46, RGBA(15,17,22,255));
     fill_rect(cv, 0, 46, UI_SCR_W, 1, C_BORDER);
-    if (!is_home) {
+    if (is_home) {
+        draw_text(cv, small, 16, (46-font_lh(small))/2, GX9_VERSION, C_TXT_SUB);
+    } else {
         stroke_rrect(cv, 14, 7, 32, 32, 16, 2, C_TXT_SUB);
         draw_line(cv, 33, 16, 26, 23, 2, C_TXT);
         draw_line(cv, 26, 23, 33, 30, 2, C_TXT);
@@ -1824,7 +1824,7 @@ static void render_page_finetune(cv_t *cv, const gx9_ui_state_t *st)
 
     static const char *const cn[9]={"应用浓度","高光滚降","色彩密度","HDF 高光柔化","胶片颗粒","胶片自动白平衡","仅色度降噪","暗角 JPG","冷边 JPG"};
     static const char *const en[9]={"Strength","Highlight roll-off","Color density","HDF diffusion","Film grain","Auto film WB","Chroma NR only","Vignette JPG","Cool edge JPG"};
-    int rx=LIST_X,rw=LIST_W,ry0=54,rh=FT_H,gap=FT_STEP-FT_H;
+    int rx=LIST_X,rw=LIST_W,ry0=54,rh=LIST_H,gap=LIST_STEP-LIST_H;
     u32 vis=LIST_ROWS, scroll=list_top(st->ft_row, st->ft_scroll, 9);
     for(u32 vi=0;vi<vis;vi++){
         u32 row=scroll+vi;
@@ -1853,21 +1853,8 @@ static void render_page_finetune(cv_t *cv, const gx9_ui_state_t *st)
     int thumb_y=sb_y+((sb_h-thumb_h)*(int)scroll)/4;
     fill_rrect(cv,sb_x,thumb_y,4,thumb_h,2,cv->accent);
 
-    int half_w = FT_BUTTON_W;
-    int foc_save = (st->ft_row == 9u), foc_rst = (st->ft_row == 10u);
-    int by = FT_BUTTON_Y, bh = 46;
-    fill_rrect(cv, rx, by, half_w, bh, 12, foc_save ? C_CARD_HI : RGBA(28, 38, 32, 255));
-    stroke_rrect(cv, rx, by, half_w, bh, 12, foc_save ? 2 : 1, foc_save ? cv->accent : C_GREEN);
-    draw_text_center(cv, f_md, rx + half_w / 2, by + (bh - font_lh(f_md)) / 2, half_w, L(st, "保存", "Save"),
-                     foc_save ? cv->accent : C_GREEN);
-
-    int rx2 = rx + half_w + 12;
-    fill_rrect(cv, rx2, by, half_w, bh, 12, foc_rst ? C_CARD_HI : RGBA(36, 28, 30, 255));
-    stroke_rrect(cv, rx2, by, half_w, bh, 12, foc_rst ? 2 : 1, foc_rst ? cv->accent : C_RED);
-    draw_text_center(cv, f_md, rx2 + half_w / 2, by + (bh - font_lh(f_md)) / 2, half_w, L(st, "重置", "Reset"),
-                     foc_rst ? cv->accent : C_RED);
-
-    draw_nav_bar(cv, st,
+    draw_nav_bar_ex(cv, st,
+                 "AE锁", L(st, "重置", "Reset"),
                  "↑↓",    L(st, "选择", "Select"),
                  L(st, "←→/波轮", "←→/Dial"), L(st, "调节", "Adjust"),
                  "DISP",  L(st, "预览", "Preview"),
@@ -3006,39 +2993,29 @@ static int sd_cw_qdeg(int dx, int dy)
     else                         return (ay <= ax) ? (1080 + a) : (1440 - a);
 }
 
-static u32 sd_ring_color(int ang_q, int sweep_q, u32 pct)
+/* Quarter circle in percent steps, radius 96 px. */
+static int sd_sin(int phase)
 {
-    if (pct <= 12u) return C_RED;
-    if (pct <= 30u) return C_AMBER;
-    int t = (sweep_q > 0) ? ((ang_q * 255) / sweep_q) : 0;
-    if (t > 255) t = 255;
-    /* Smooth 2-stop rainbow/cyan->green->amber ring */
-    int r, g, b;
-    if (t < 128) {
-        int u = t * 2;
-        r = 68  + ((92 - 68) * u) / 255;
-        g = 212 + ((224 - 212) * u) / 255;
-        b = 228 + ((138 - 228) * u) / 255;
-    } else {
-        int u = (t - 128) * 2;
-        r = 92  + ((242 - 92) * u) / 255;
-        g = 224 + ((196 - 224) * u) / 255;
-        b = 138 + ((86 - 138) * u) / 255;
-    }
-    return RGBA(r, g, b, 255);
+    static const u8 quarter[26] = { 0, 6, 12, 18, 24, 30, 35, 41, 46, 51, 56, 61, 66, 70, 74, 78, 81, 84, 87, 89, 91, 93, 94, 95, 96, 96 };
+    phase %= 100;
+    int t = phase % 50;
+    int v = quarter[t > 25 ? 50-t : t];
+    return phase >= 50 ? -v : v;
 }
 
 static void draw_sd_ring(cv_t *cv, const gx9_ui_state_t *st, int cx, int cy, u32 free_mb, u32 total_mb)
 {
-    const int ro = 78, ri = 64;
-    int y0 = cy - ro - 1; if (y0 < cv->ry) y0 = cv->ry;
-    int y1 = cy + ro + 1; if (y1 >= cv->ry + cv->rh) y1 = cv->ry + cv->rh - 1;
+    const int ro = 102, ri = 90;
+    int y0 = cy - ro - 1; if (y0 < cv->ry-cv->y_slide) y0 = cv->ry-cv->y_slide;
+    int y1 = cy + ro + 1; if (y1 >= cv->ry+cv->rh-cv->y_slide) y1 = cv->ry+cv->rh-cv->y_slide-1;
     int valid = (total_mb > 0u);
     u32 fm = valid ? ((free_mb > total_mb) ? total_mb : free_mb) : 0u;
     u32 pct = valid ? (u32)(((unsigned long long)fm * 100ull + (total_mb >> 1)) / total_mb) : 0u;
     if (pct > 100u) pct = 100u;
     int sweep_q = valid ? (int)((pct * 1440u + 50u) / 100u) : 0;
-    u32 track_col = RGBA(36, 42, 54, 255);
+    u32 track_col = RGBA(56,60,68,255);
+    u32 arc = pct <= 20 ? RGBA(255,69,58,255) : RGBA(48,209,88,255);
+    int ex = sd_sin(pct), ey = -sd_sin(pct+25);
 
     for (int y = y0; y <= y1; y++) {
         int dy = y - cy;
@@ -3056,7 +3033,9 @@ static void draw_sd_ring(cv_t *cv, const gx9_ui_state_t *st, int cx, int cy, u32
             u32 base = track_col;
             if (valid && sweep_q > 0) {
                 int aq = sd_cw_qdeg(x - cx, dy);
-                if (aq <= sweep_q) base = sd_ring_color(aq, sweep_q, pct);
+                int dx = x-cx;
+                if (aq <= sweep_q || dx*dx+(dy+96)*(dy+96) <= 36 ||
+                    (dx-ex)*(dx-ex)+(dy-ey)*(dy-ey) <= 36) base = arc;
             }
             put_px(cv, x, y, (base & 0xffffff00u) | aa);
         }
@@ -3066,7 +3045,7 @@ static void draw_sd_ring(cv_t *cv, const gx9_ui_state_t *st, int cx, int cy, u32
         char pb[12];
         char *pp = append_int(pb, (int)pct, 0, pb + 9);
         *pp++ = '%'; *pp = '\0';
-        draw_text_center(cv, 0u, cx, cy - font_lh(0u) / 2, ro * 2, pb, C_TXT);
+        draw_text_center(cv, 3u, cx, cy - font_lh(3u) / 2, ro * 2, pb, pct <= 20 ? RGBA(255,102,92,255) : C_TXT);
     } else {
         draw_text_center(cv, 0u, cx, cy - font_lh(0u) / 2, ro * 2, L(st, "未知", "N/A"), C_TXT_SUB);
     }
@@ -3106,15 +3085,15 @@ static void render_page_tools(cv_t *cv, const gx9_ui_state_t *st)
 
     /* SD Card Remaining Colored Ring (0 = Unknown / 未知) */
     int mid=lx+lw/2;
-    draw_sd_ring(cv,st,mid,ly+157,st->sd_free_mb,st->sd_total_mb);
-    draw_text_center(cv,f_sm,mid,ly+251,lw-20,L(st,"SD 卡剩余容量","SD Free"),C_TXT_SUB);
+    draw_sd_ring(cv,st,mid,ly+170,st->sd_free_mb,st->sd_total_mb);
+    draw_text_center(cv,f_sm,mid,ly+282,lw-20,L(st,"SD 卡剩余容量","SD Free"),C_TXT_SUB);
     char text[48], *end=text+46;
     if(st->sd_total_mb){
         char *p=append_mb_cap(text,st->sd_free_mb,end);
         p=append_str(p," / ",end);
         *append_mb_cap(p,st->sd_total_mb,end)=0;
-        draw_text_center(cv,1,mid,ly+299,lw-12,text,C_TXT);
-    }else draw_text_center(cv,1,mid,ly+299,lw-12,L(st,"未知","Unknown"),C_TXT_DIM);
+        draw_text_center(cv,1,mid,ly+325,lw-12,text,C_TXT);
+    }else draw_text_center(cv,1,mid,ly+325,lw-12,L(st,"未知","Unknown"),C_TXT_DIM);
 
     /* System settings */
     int rx = LIST_X, rw = LIST_W, ry0 = 54, rh = LIST_H, gap = LIST_STEP-LIST_H;
@@ -3352,7 +3331,7 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
         int edge = LIST_X+LIST_W, height = 380;
         u32 count = 0;
         switch (st->page) {
-        case UI_PAGE_FINETUNE: height = FT_STEP*(LIST_ROWS-1)+FT_H; count = 9; break;
+        case UI_PAGE_FINETUNE: count = 9; break;
         case UI_PAGE_ADJUST: edge = 840; count = 8; break;
         case UI_PAGE_WATERMARK: edge = 838; count = 8; break;
         case UI_PAGE_INTERFACE: count = 6; break;
@@ -3422,8 +3401,8 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
         for (u32 vi = 0u; vi < LIST_ROWS; vi++) {
             u32 row = sc + vi;
             if (row >= 9u) break;
-            int y = 54 + (int)vi * FT_STEP;
-            if (in_rect(tx, ty, LIST_X, y, LIST_W, FT_H)) {
+            int y = 54 + (int)vi * LIST_STEP;
+            if (in_rect(tx, ty, LIST_X, y, LIST_W, LIST_H)) {
                 if (row < 4u || row == 7u) {
                     out->kind = UI_HIT_SLIDER; out->param = row;
                     out->val_pct = slider_pct(tx, LIST_X+14, LIST_W-28);
@@ -3433,8 +3412,6 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
                 return 1;
             }
         }
-        if (in_rect(tx, ty, LIST_X, FT_BUTTON_Y, FT_BUTTON_W, 46)) { out->kind = UI_HIT_FT_BTN; out->param = 0u; return 1; }
-        if (in_rect(tx, ty, LIST_X+FT_BUTTON_W+12, FT_BUTTON_Y, FT_BUTTON_W, 46)) { out->kind = UI_HIT_FT_BTN; out->param = 1u; return 1; }
         return 0;
     }
 
