@@ -49,7 +49,7 @@ static void run_band_sim(gx9_post_mgr_t *mgr,
                          int *fw_blend_called_out)
 {
     if (fw_blend_called_out) *fw_blend_called_out = 0;
-    if (!mgr->worker_skipped && (!mgr->armed || !cur_snap->post_active)) {
+    if (!gx9_post_mgr_should_handle(mgr, now, (int)cur_snap->post_active)) {
         if (fw_blend_called_out) *fw_blend_called_out = 1;
         return;
     }
@@ -349,8 +349,10 @@ static void test_p5_sequences_and_pixel_match(void)
             run_band_sim(&ref_m, 0xA002u, 0xB002u, src2_y, src2_c, ref2_y, ref2_c, W, H, W, 1u, h0, h1, 3100u, &snap2, 1, &fb);
         }
 
-        /* Scenario A: Interleaved Shot 1 Band 0 + Review Thumbnail + mid-flight settings/orientation change + Shot 1 Band 1!
-         * Verify Shot 1 matches independent ref1 BIT-FOR-BIT despite thumbnail & changed globals! */
+        /* Scenario A1 (repro.patch): Main Band 0 -> Interleaved 1-band Thumbnail -> OEM disarm (kind=3) +
+         * effects turned OFF (snap2.post_active=0) -> Main Band 1!
+         * NO artificial m.armed=1 re-arm! Main Band 1 MUST NOT fall back to OEM fw_blend_fn,
+         * MUST match ref1 BIT-FOR-BIT, and after Band 1 finishes the NEXT OEM filter job MUST recover! */
         {
             gx9_post_mgr_t m;
             gx9_post_mgr_reset(&m);
@@ -358,6 +360,7 @@ static void test_p5_sequences_and_pixel_match(void)
             u8 *th_dy = (u8 *)malloc(160u * 120u), *th_dc = (u8 *)malloc(160u * 120u);
             fill_scene(th_sy, th_sc, 160u, 120u, 160u, 7u);
             gx9_post_snap_t th_snap = make_snap(WM_STYLE_FUJI_WHITE, WM_ORIENT_LANDSCAPE, GX9_GRAIN_OFF, 0x3333u, 1);
+            gx9_post_snap_t mut_snap = snap2;
 
             assert(gx9_post_mgr_on_req(&m, 0x1000u, 0u, 0u, 1u, 1000u, 1, 0) == 1);
             assert(gx9_post_mgr_can_skip(&m, 1010u, 1) == 1u);
@@ -365,15 +368,65 @@ static void test_p5_sequences_and_pixel_match(void)
             run_band_sim(&m, 0xA001u, 0xB001u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 0u, h0, h1, 1020u, &snap1, 1, &fb);
             assert(fb == 0);
 
-            /* Interleave 1-band thumbnail AND try to change snap to snap2 (different orient/style/grain!) */
-            run_band_sim(&m, 0xC001u, 0xD001u, th_sy, th_sc, th_dy, th_dc, 160u, 120u, 160u, 0u, 120u, 0u, 1050u, &th_snap, 0, &fb);
-            /* Re-arm / simulate sticky worker for Shot 1 Band 1 with MUTATED cur_snap = snap2! */
-            m.armed = 1u;
-            run_band_sim(&m, 0xA001u, 0xB001u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 1u, h0, h1, 1100u, &snap2, 1, &fb);
+            /* Interleave 1-band thumbnail: finishing thumbnail MUST NOT drop main-frame protection! */
+            run_band_sim(&m, 0xC001u, 0xD001u, th_sy, th_sc, th_dy, th_dc, 160u, 120u, 160u, 0u, 120u, 0u, 1080u, &th_snap, 0, &fb);
+            assert(fb == 0 && m.worker_skipped == 1u && m.worker_active == 1u && m.armed == 1u);
+            assert(m.frames[0].done == 0u && m.frames[0].band_mask == 1u);
+
+            /* OEM filter disarm + user turns effects OFF before Main Band 1 */
+            assert(gx9_post_mgr_on_req(&m, 0x9999u, 3u, 0u, 1u, 1135u, 1, 0) == 0);
+            assert(m.disarm_pending == 1u && m.armed == 1u && m.worker_skipped == 1u);
+            mut_snap.post_active = 0u;
+            run_band_sim(&m, 0xA001u, 0xB001u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 1u, h0, h1, 1140u, &mut_snap, 1, &fb);
             assert(fb == 0);
-            /* Shot 1 MUST be bit-for-bit identical to independent reference ref1! */
+            assert(m.frames[0].done == 1u && !m.worker_skipped && !m.worker_active && !m.armed && !m.disarm_pending);
             assert(memcmp(dst1_y, ref1_y, sz) == 0);
             assert(memcmp(dst1_c, ref1_c, sz) == 0);
+
+            /* Next OEM filter job recovers 100% natively (blur NOT skipped, fw_blend_fn called)! */
+            assert(gx9_post_mgr_can_skip(&m, 1220u, 1) == 0u);
+            run_band_sim(&m, 0xA099u, 0xB099u, src2_y, src2_c, dst2_y, dst2_c, W, H, W, 0u, h0, h1, 1230u, &snap2, 1, &fb);
+            assert(fb == 1);
+            free(th_sy); free(th_sc); free(th_dy); free(th_dc);
+        }
+
+        /* Scenario A2 (repro2.patch): Main Band 0 -> OEM disarm (1075ms) -> Interleaved 1-band Thumbnail (1080ms) ->
+         * Main Band 1 (1140ms) with mutated snap2!
+         * NO artificial m.armed=1 re-arm! Thumbnail finish MUST NOT execute deferred disarm while Main is incomplete! */
+        {
+            gx9_post_mgr_t m;
+            gx9_post_mgr_reset(&m);
+            u8 *th_sy = (u8 *)malloc(160u * 120u), *th_sc = (u8 *)malloc(160u * 120u);
+            u8 *th_dy = (u8 *)malloc(160u * 120u), *th_dc = (u8 *)malloc(160u * 120u);
+            fill_scene(th_sy, th_sc, 160u, 120u, 160u, 11u);
+            gx9_post_snap_t th_snap = make_snap(WM_STYLE_FUJI_WHITE, WM_ORIENT_LANDSCAPE, GX9_GRAIN_OFF, 0x4444u, 1);
+
+            assert(gx9_post_mgr_on_req(&m, 0x1000u, 0u, 0u, 1u, 1000u, 1, 0) == 1);
+            assert(gx9_post_mgr_can_skip(&m, 1010u, 1) == 1u);
+            int fb = 0;
+            run_band_sim(&m, 0xA001u, 0xB001u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 0u, h0, h1, 1020u, &snap1, 1, &fb);
+            assert(fb == 0);
+
+            /* OEM disarm arrives BEFORE interleaved thumbnail */
+            assert(gx9_post_mgr_on_req(&m, 0x9999u, 3u, 0u, 1u, 1075u, 1, 0) == 0);
+            assert(m.disarm_pending == 1u && m.worker_skipped == 1u && m.armed == 1u);
+
+            /* Interleaved 1-band thumbnail finishes -> MUST keep main protected & disarm deferred! */
+            run_band_sim(&m, 0xC001u, 0xD001u, th_sy, th_sc, th_dy, th_dc, 160u, 120u, 160u, 0u, 120u, 0u, 1080u, &th_snap, 0, &fb);
+            assert(fb == 0 && m.worker_skipped == 1u && m.armed == 1u && m.disarm_pending == 1u);
+            assert(m.frames[0].done == 0u && m.frames[0].band_mask == 1u);
+
+            /* Main Band 1 arrives with mutated snap2 -> completes Shot 1 bit-for-bit identical to ref1! */
+            run_band_sim(&m, 0xA001u, 0xB001u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 1u, h0, h1, 1140u, &snap2, 1, &fb);
+            assert(fb == 0);
+            assert(m.frames[0].done == 1u && !m.worker_skipped && !m.worker_active && !m.armed && !m.disarm_pending);
+            assert(memcmp(dst1_y, ref1_y, sz) == 0);
+            assert(memcmp(dst1_c, ref1_c, sz) == 0);
+
+            /* Next OEM filter job recovers 100% natively! */
+            assert(gx9_post_mgr_can_skip(&m, 1220u, 1) == 0u);
+            run_band_sim(&m, 0xA099u, 0xB099u, src2_y, src2_c, dst2_y, dst2_c, W, H, W, 0u, h0, h1, 1230u, &snap2, 1, &fb);
+            assert(fb == 1);
             free(th_sy); free(th_sc); free(th_dy); free(th_dc);
         }
 
@@ -394,6 +447,43 @@ static void test_p5_sequences_and_pixel_match(void)
             /* Shot 2 MUST match ref2 BIT-FOR-BIT — ZERO Shot 1 contamination! */
             assert(memcmp(dst2_y, ref2_y, sz) == 0);
             assert(memcmp(dst2_c, ref2_c, sz) == 0);
+            assert(!m.worker_active && !m.worker_skipped);
+
+            /* Immediate next OEM filter (< 4000ms after Shot 1 stamp!) MUST disarm & run natively! */
+            assert(gx9_post_mgr_on_req(&m, 0x9998u, 3u, 0u, 1u, 1400u, 1, 0) == 0);
+            assert(m.armed == 0u && m.disarm_pending == 0u);
+            assert(gx9_post_mgr_can_skip(&m, 1410u, 1) == 0u);
+            run_band_sim(&m, 0xA098u, 0xB098u, src2_y, src2_c, dst2_y, dst2_c, W, H, W, 0u, h0, h1, 1420u, &snap2, 1, &fb);
+            assert(fb == 1);
+        }
+
+        /* Scenario E: Cancelled Main Band 0 + Interleaved Thumbnail + Disarm + Timeout -> clean auto-recovery
+         * so a subsequent OEM filter runs natively without stalling forever! */
+        {
+            gx9_post_mgr_t m;
+            gx9_post_mgr_reset(&m);
+            u8 *th_sy = (u8 *)malloc(160u * 120u), *th_sc = (u8 *)malloc(160u * 120u);
+            u8 *th_dy = (u8 *)malloc(160u * 120u), *th_dc = (u8 *)malloc(160u * 120u);
+            fill_scene(th_sy, th_sc, 160u, 120u, 160u, 19u);
+            gx9_post_snap_t th_snap = make_snap(WM_STYLE_FUJI_WHITE, WM_ORIENT_LANDSCAPE, GX9_GRAIN_OFF, 0x5555u, 1);
+
+            assert(gx9_post_mgr_on_req(&m, 0x1000u, 0u, 0u, 1u, 1000u, 1, 0) == 1);
+            assert(gx9_post_mgr_can_skip(&m, 1010u, 1) == 1u);
+            int fb = 0;
+            /* Shot 1 Band 0 finishes at t=1070 (last_tick=1070), then Band 1 is CANCELLED! */
+            run_band_sim(&m, 0xA001u, 0xB001u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 0u, h0, h1, 1020u, &snap1, 1, &fb);
+            run_band_sim(&m, 0xC001u, 0xD001u, th_sy, th_sc, th_dy, th_dc, 160u, 120u, 160u, 0u, 120u, 0u, 1080u, &th_snap, 0, &fb);
+            assert(gx9_post_mgr_on_req(&m, 0x9997u, 3u, 0u, 1u, 1135u, 1, 0) == 0);
+            assert(m.disarm_pending == 1u && m.worker_skipped == 1u);
+
+            /* Still within 4000ms of Band 0 last_tick (1070 + 3999 = 5069) -> stays protected */
+            assert(gx9_post_mgr_worker_busy(&m, 5069u) == 1);
+            /* Past timeout (1070 + 4000 = 5070) -> auto-retires cancelled frame & executes deferred disarm! */
+            assert(gx9_post_mgr_can_skip(&m, 5080u, 1) == 0u);
+            assert(m.frames[0].done == 1u && !m.worker_active && !m.worker_skipped && !m.armed && !m.disarm_pending);
+            run_band_sim(&m, 0xA097u, 0xB097u, src2_y, src2_c, dst2_y, dst2_c, W, H, W, 0u, h0, h1, 5090u, &snap2, 1, &fb);
+            assert(fb == 1);
+            free(th_sy); free(th_sc); free(th_dy); free(th_dc);
         }
 
         /* Scenario C: Duplicate Band 1 & Missing Band 0 (out-of-order Band 1 first)! */
@@ -453,7 +543,7 @@ static void test_p5_sequences_and_pixel_match(void)
             assert(gx9_post_mgr_on_req(&m, 0x1000u, 0u, 0u, 1u, 2015u, 0, 0) == 0);
             run_band_sim(&m, 0xA005u, 0xB005u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 0u, h0, h1, 2020u, &off_snap, 1, &fb);
             assert(fb == 0);
-            run_band_sim(&m, 0xA005u, 0xB005u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 1u, h0, h1, 2040u, &off_snap, 1, &fb);
+            run_band_sim(&m, 0xA005u, 0xB005u, src1_y, src1_c, dst1_y, dst1_c, W, H, W, 1u, h0, h1, 2080u, &off_snap, 1, &fb);
             assert(fb == 0 && !m.armed && !m.worker_skipped);
             assert(memcmp(dst1_y, src1_y, sz) == 0 && memcmp(dst1_c, src1_c, sz) == 0);
         }

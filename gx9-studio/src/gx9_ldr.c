@@ -3910,8 +3910,9 @@ int gx9_grain_blend_hook(u32 *rq)
     u32 t0 = sys_ticks();
     int post_now = gx9_post_any_active();
     /* Only fall back to OEM fw_blend_fn when blur was NOT skipped (so bufD is initialized!).
-     * If worker_skipped==1, bufD holds uninitialized Pool 16 DRAM -> NEVER pass to fw_blend_fn! */
-    if (!g_post_mgr.worker_skipped && (!g_post_mgr.armed || !post_now)) {
+     * gx9_post_mgr_should_handle auto-expires timed-out cancelled jobs and keeps worker_skipped
+     * sticky across interleaved thumbnails until all in-flight frames complete. */
+    if (!gx9_post_mgr_should_handle(&g_post_mgr, t0, post_now)) {
         return ((fw_blend_fn_t)(GX9_GRAIN_BLEND_FN | 1u))(rq);
     }
 
@@ -3920,8 +3921,14 @@ int gx9_grain_blend_hook(u32 *rq)
     if (fmt == 2u) { stride <<= 1; fmt = 0u; }
     if (w == 0u || h == 0u || w > 6000u || stride < w) {
         if (g_post_mgr.worker_skipped) {
-            g_post_mgr.worker_skipped = 0u;
-            g_post_mgr.worker_active  = 0u;
+            if (!gx9_post_mgr_has_inflight_frame(&g_post_mgr, t0, (u32 *)0)) {
+                g_post_mgr.worker_skipped = 0u;
+                g_post_mgr.worker_active  = 0u;
+                if (g_post_mgr.disarm_pending) {
+                    g_post_mgr.armed = 0u;
+                    g_post_mgr.disarm_pending = 0u;
+                }
+            }
             return 1;
         }
         return ((fw_blend_fn_t)(GX9_GRAIN_BLEND_FN | 1u))(rq);

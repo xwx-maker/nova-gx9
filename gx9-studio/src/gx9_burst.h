@@ -192,12 +192,18 @@ static void gx9_post_mgr_reset(gx9_post_mgr_t *m)
     for (u32 i = 0u; i < (u32)sizeof(*m); i++) p[i] = 0u;
 }
 
+static inline int gx9_tick_expired(u32 now, u32 ref_tick, u32 ttl_ms)
+{
+    u32 age = now - ref_tick;
+    return (age >= ttl_ms && age < 0x80000000u) ? 1 : 0;
+}
+
 static int gx9_stamp_lookup(const gx9_stamp_ring_t *r, u32 req_id, u32 now)
 {
     if (!r || req_id == 0u) return 0;
     for (u32 i = 0u; i < GX9_STAMP_RING_N; i++) {
         if (r->ent[i].valid && r->ent[i].req_id == req_id &&
-            (now - r->ent[i].tick) < GX9_STAMP_TTL_MS) {
+            !gx9_tick_expired(now, r->ent[i].tick, GX9_STAMP_TTL_MS)) {
             return 1;
         }
     }
@@ -231,11 +237,43 @@ static void gx9_stamp_record(gx9_stamp_ring_t *r, u32 req_id, u32 layout, u32 no
     r->ent[idx].valid  = 1u;
 }
 
+/* Returns 1 if any tracked frame slot is still incomplete and within timeout;
+ * auto-retires stale/cancelled frames past GX9_WORKER_TIMEOUT_MS. */
+static int gx9_post_mgr_has_inflight_frame(gx9_post_mgr_t *m, u32 now, u32 *latest_tick_out)
+{
+    if (!m) return 0;
+    int inflight = 0;
+    u32 best_age = 0xffffffffu;
+    u32 best_tick = 0u;
+    for (u32 i = 0u; i < GX9_POST_FRAME_SLOTS; i++) {
+        gx9_post_frame_t *s = &m->frames[i];
+        if (s->valid && !s->done) {
+            if (!gx9_tick_expired(now, s->last_tick, GX9_WORKER_TIMEOUT_MS)) {
+                u32 age = now - s->last_tick;
+                if (age >= 0x80000000u) age = 0u;
+                inflight = 1;
+                if (age < best_age) {
+                    best_age = age;
+                    best_tick = s->last_tick;
+                }
+            } else {
+                s->done = 1u;
+            }
+        }
+    }
+    if (latest_tick_out && inflight) *latest_tick_out = best_tick;
+    return inflight;
+}
+
 static int gx9_post_mgr_worker_busy(gx9_post_mgr_t *m, u32 now)
 {
     if (!m) return 0;
+    u32 inflight_tick = now;
+    if (gx9_post_mgr_has_inflight_frame(m, now, &inflight_tick)) {
+        return 1;
+    }
     if (m->worker_active || m->worker_skipped) {
-        if ((now - m->worker_tick) < GX9_WORKER_TIMEOUT_MS) return 1;
+        if (!gx9_tick_expired(now, m->worker_tick, GX9_WORKER_TIMEOUT_MS)) return 1;
         /* Auto-recover cleanly if OEM worker cancelled/aborted without calling Band 1 */
         m->worker_active  = 0u;
         m->worker_skipped = 0u;
@@ -247,11 +285,13 @@ static int gx9_post_mgr_worker_busy(gx9_post_mgr_t *m, u32 now)
     return 0;
 }
 
-/* Safe disarm helper: NEVER clears armed while a worker that already skipped blur is in-flight! */
+/* Safe disarm helper: NEVER clears armed while a worker that already skipped blur or any
+ * incomplete multi-band frame is in-flight; clears immediately when idle so the next OEM
+ * filter job recovers cleanly. */
 static void gx9_post_mgr_request_disarm(gx9_post_mgr_t *m, u32 now)
 {
     if (!m) return;
-    if (gx9_post_mgr_worker_busy(m, now) || gx9_stamp_has_active(&m->stamps, now)) {
+    if (gx9_post_mgr_worker_busy(m, now)) {
         m->disarm_pending = 1u;
     } else {
         m->armed = 0u;
@@ -308,7 +348,8 @@ static int gx9_post_mgr_on_req(gx9_post_mgr_t *m, u32 req_id, u32 cur_kind, u32 
 static u32 gx9_post_mgr_can_skip(gx9_post_mgr_t *m, u32 now, int post_active)
 {
     if (!m) return 0u;
-    if (m->worker_skipped && (now - m->worker_tick) < GX9_WORKER_TIMEOUT_MS) {
+    (void)gx9_post_mgr_worker_busy(m, now);
+    if (m->worker_skipped) {
         m->worker_tick = now;
         return 1u;
     }
@@ -319,6 +360,16 @@ static u32 gx9_post_mgr_can_skip(gx9_post_mgr_t *m, u32 now, int post_active)
         return 1u;
     }
     return 0u;
+}
+
+/* Blend-hook entry decision: auto-expires timed-out abandoned frames/workers first, then
+ * guarantees takeover whenever blur was skipped (or armed & active). */
+static int gx9_post_mgr_should_handle(gx9_post_mgr_t *m, u32 now, int post_now)
+{
+    if (!m) return 0;
+    (void)gx9_post_mgr_worker_busy(m, now);
+    if (m->worker_skipped) return 1;
+    return (m->armed && post_now) ? 1 : 0;
 }
 
 /* Exact verified firmware 0x0403b572 stack layout validator:
@@ -385,7 +436,7 @@ static gx9_post_frame_t *gx9_post_mgr_acquire(gx9_post_mgr_t *m,
         band_idx = 0u;
     } else if (hint_band == 0 || hint_band == 1) {
         band_idx = (u32)hint_band;
-    } else if (slot && !slot->done && (now - slot->last_tick) < GX9_STAMP_TTL_MS) {
+    } else if (slot && !slot->done && !gx9_tick_expired(now, slot->last_tick, GX9_STAMP_TTL_MS)) {
         if ((slot->band_mask & 1u) && !(slot->band_mask & 2u) && h == slot->h1) band_idx = 1u;
         else if (!(slot->band_mask & 1u) && (slot->band_mask & 2u) && h == slot->h0) band_idx = 0u;
         else band_idx = 0u;
@@ -405,7 +456,7 @@ static gx9_post_frame_t *gx9_post_mgr_acquire(gx9_post_mgr_t *m,
         }
         slot = best;
         need_init = 1;
-    } else if (slot->done || (now - slot->last_tick) >= GX9_STAMP_TTL_MS) {
+    } else if (slot->done || gx9_tick_expired(now, slot->last_tick, GX9_STAMP_TTL_MS)) {
         need_init = 1;
     } else if (total_bands == 1u) {
         need_init = 1;
@@ -428,6 +479,7 @@ static gx9_post_frame_t *gx9_post_mgr_acquire(gx9_post_mgr_t *m,
         slot->total_bands = (u8)total_bands;
         slot->valid       = 1u;
         slot->committed   = 1u;
+        slot->last_tick   = now;
         slot->seq         = ++m->shot_seq;
         if (cur_snap) gx9_post_copy_bytes(&slot->snap, cur_snap, (u32)sizeof(slot->snap));
     }
@@ -460,11 +512,18 @@ static void gx9_post_mgr_finish_band(gx9_post_mgr_t *m, gx9_post_frame_t *slot,
     }
     if (finished) {
         slot->done = 1u;
-        m->worker_active  = 0u;
-        m->worker_skipped = 0u;
-        if (m->disarm_pending) {
-            m->armed = 0u;
-            m->disarm_pending = 0u;
+        u32 inflight_tick = now;
+        if (gx9_post_mgr_has_inflight_frame(m, now, &inflight_tick)) {
+            /* Another frame (e.g. 2-band main photo while a 1-band thumbnail finished) is
+             * still mid-flight: preserve worker_skipped / armed / disarm_pending until it ends! */
+            m->worker_tick = inflight_tick;
+        } else {
+            m->worker_active  = 0u;
+            m->worker_skipped = 0u;
+            if (m->disarm_pending) {
+                m->armed = 0u;
+                m->disarm_pending = 0u;
+            }
         }
     }
 }
