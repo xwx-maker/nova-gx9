@@ -2070,6 +2070,15 @@ static u8 gx9_bat_pct_from_hw(void)
 }
 
 /* Refresh live state for v12.0 Authentic Hardware-Bound 3:2 Minimalist HUD (~12 Hz in Live View) */
+/* GX9 v1.5: 0x0426b6ea updates S2 on pop-up/hotshoe changes. Follow the
+ * effective code and recording override used by 0x048a87fe, not the packed
+ * key event or the requested menu mode. */
+static u8 gx9_current_flash_icon(void)
+{
+    const volatile u8 *s2 = (const volatile u8 *)GX9_ST_S2;
+    return gx9_flash_icon_oem(s2[0x480u], (u8)(s2[0x521u] == 1u));
+}
+
 static void gx9_hud_refresh_state(void)
 {
     gx9_update_rtc_strings();
@@ -2088,13 +2097,7 @@ static void gx9_hud_refresh_state(void)
     g_hud_st.preserve_fn   = (u8)(g_disp_cur.is_1to1 ? 1u : 0u);
     if (!g_disp_cur.is_1to1) g_hud_st.fn_drawer_open = 0u;
     g_hud_st.is_mf         = 0u;
-    /* Exact GX9 v1.5 OEM live flash icon state: ST_S2+0x480 (0x06138110, written live by 0x0426b6ea /
-     * 0x0401d530 on physical pop-up switch ST_KS_EVT+0x30[19:18], hotshoe [20], menu change, silent
-     * shutter, recording; rendered by postboot1 0x048a87fe -> table 0x04a8d66a).
-     * Live WB shift AB/GM at ST_S2+0x490/+0x492 (0x0401d568..0x0401d58c). */
-    g_hud_st.flash_mode = gx9_flash_icon_oem(
-        *(const volatile u8 *)(GX9_ST_S2 + 0x480u),
-        (u8)(gx9_st_recording() ? 1u : 0u));
+    g_hud_st.flash_mode = gx9_current_flash_icon();
     g_hud_st.wb_ab = gx9_wb_shift_clamp((int)(*(const volatile i16 *)(GX9_ST_S2 + 0x490u)));
     g_hud_st.wb_gm = gx9_wb_shift_clamp((int)(*(const volatile i16 *)(GX9_ST_S2 + 0x492u)));
     g_hud_st.meter_mode = gx9_meter_icon(*(const volatile u8 *)GX9_ST_S_METER);
@@ -2411,7 +2414,7 @@ static u8 gx9_detect_qmenu_uc(u32 fb)
     for (unsigned z = 0u; z < 3u; ++z) {
         u32 y0 = (z == 0u) ? 86u  : ((z == 1u) ? 344u : 50u);
         u32 y1 = (z == 0u) ? 298u : ((z == 1u) ? 418u : 78u);
-        u32 ys = (z == 0u) ? 13u  : ((z == 1u) ? 14u  : 14u);
+        u32 ys = (z == 0u) ? 13u : 14u;
         u32 x0 = (z == 0u) ? 140u : ((z == 1u) ? 160u : 120u);
         u32 x1 = (z == 2u) ? 740u : 700u;
         for (u32 y = y0; y <= y1; y += ys) {
@@ -6403,18 +6406,12 @@ static int gx9_ldr_step(void)
             gx9_poll_live_accel(0);
         }
 
-        {
-            static u16 s_prev_flash_obs;
-            u32 sw_f = ((*(const volatile u32 *)(GX9_ST_KS_EVT + 0x30u)) >> 18) & 7u;
-            u16 obs  = (u16)(0x8000u | (sw_f << 8) | (u32)(*(const volatile u8 *)(GX9_ST_S2 + 0x480u)));
-            if (obs != s_prev_flash_obs) {
-                s_prev_flash_obs = obs;
-                g_last_hud_full_tick = 0u;
-            }
-        }
         if (g_last_hud_full_tick == 0u || (now - g_last_hud_full_tick) >= 80u) {
             g_last_hud_full_tick = now ? now : 1u;
             gx9_hud_refresh_state();
+        } else {
+            /* The HUD signature triggers a repaint only when the icon changes. */
+            g_hud_st.flash_mode = gx9_current_flash_icon();
         }
 
         if (gx9_st_plain_liveview()) {
