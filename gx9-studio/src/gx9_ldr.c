@@ -269,6 +269,8 @@ static u32            g_lmgr_dirty;
 
 /* Dedicated 4.2 KiB config I/O struct so background GX9CFG autosave NEVER touches g_band_buf or g_ui_draw_lock! */
 static volatile u32 shutter_down_tick;
+static gx9_shutter_press_t g_shutter_press;
+static volatile u32 g_lut_still_seq;
 static gx9_cfg_t      g_cfg_io;
 static gx9_effects_t film_fx[MAX_LUTS];
 typedef struct {
@@ -669,6 +671,7 @@ void gx9_key_after(u8 *evt)
     u32 raw = *held_p;
     if((raw & GX9_K_SHUTTER_FULL) && !(g_ldr.raw_keys & GX9_K_SHUTTER_FULL))
         shutter_down_tick=sys_ticks();
+    gx9_shutter_update(&g_shutter_press, (raw & GX9_K_SHUTTER_FULL) != 0u, sys_ticks());
     g_ldr.scans++;
     g_ldr.raw_keys = raw;
 
@@ -3574,14 +3577,15 @@ static int gx9_load_luts_from_sd(void)
 /* ---- 8. Hardware 3D LUT Hook + Still JPEG Grain / Radial Vignette / Direct-Out Watermark ---- */
 void gx9_lut_before(u8 *sec)
 {
+    u32 unit_bit = (*(u32 *)sec == 1u) ? 2u : 1u;
     int want = (!g_ldr.disabled_session &&
                 ((g_ldr.lut_enabled && g_ldr.lut_count > 0u && g_ldr.sd_reads > 0u) ||
                  g_ldr.assist_mode != ASSIST_OFF)) ? 1 : 0;
     if (!want) {
-        if (g_lut_was_active) {
+        if (g_lut_was_active & unit_bit) {
             sec[0x004u]            = 0u;
             *(u32 *)(sec + 0x008u) = 0u;
-            g_lut_was_active = 0u;
+            g_lut_was_active &= ~unit_bit;
         }
         return;
     }
@@ -3590,10 +3594,17 @@ void gx9_lut_before(u8 *sec)
     *(u16 *)(sec + 0x006u) = 0u;
     *(u32 *)(sec + 0x008u) = 7u;
     fw_memcpy(sec + 0x00cu, b->nodes, 729u * 4u);
-    *(u32 *)(sec + 0xb70u) = b->sig_lo;
+    /* P1 fix: unit 1 (still capture ISP pipe) can be reset by 0x0403f71e without invalidating
+     * CACHED_SIG[1] (0x06359740). Mixing a monotonic counter on unit 1 forces 0x0403e87e to upload
+     * the 729-node LUT DMA on every still photo while keeping unit 0 (60 fps live view) cached. */
+    u32 sig_lo = b->sig_lo;
+    if (unit_bit == 2u) {
+        sig_lo = (sig_lo & 0xff000000u) | ((sig_lo ^ (++g_lut_still_seq)) & 0x00ffffffu);
+    }
+    *(u32 *)(sec + 0xb70u) = sig_lo;
     *(u16 *)(sec + 0xb74u) = (u16)(b->sig_hi & 0xffffu);
     *(u16 *)(sec + 0xb76u) = 0x4c33u;
-    g_lut_was_active = 1u;
+    g_lut_was_active |= unit_bit;
     g_ldr.lut_pushes++;
 }
 
@@ -3676,10 +3687,14 @@ static void gx9_grain_stamp(u8 *req, u32 kind_off, u32 flag_off, u32 var_off, u3
 {
     u32 now = sys_ticks();
     u32 cur_kind = req ? *(volatile u32 *)(req + kind_off) : 0u;
-    int long_press = (g_ldr.raw_keys & GX9_K_SHUTTER_FULL) && (now - shutter_down_tick >= 220u);
+    int full_down = (g_ldr.raw_keys & GX9_K_SHUTTER_FULL) != 0u;
+    int held_burst = gx9_shutter_is_burst_hold(&g_shutter_press, full_down);
     u32 layout = (kind_off == GX9_GRAIN_158_KIND_OFF) ? 1u : 0u;
     int do_stamp = gx9_post_mgr_on_req(&g_post_mgr, (u32)req, cur_kind, alt_val,
-                                       layout, now, gx9_post_any_active(), long_press);
+                                       layout, now, gx9_post_any_active(), held_burst);
+    if (layout == 1u && cur_kind == 0u && alt_val == 0u) {
+        gx9_shutter_note_shot(&g_shutter_press, full_down);
+    }
     g_grain_armed = g_post_mgr.armed;
     if (!do_stamp) return;
     *(volatile u32 *)(req + kind_off) = 2u;
@@ -5090,6 +5105,7 @@ static int gx9_ldr_step(void)
         gx9_reset_key_filter_state();
         gx9_bat_filter_reset();
         gx9_post_mgr_reset(&g_post_mgr);
+        gx9_shutter_reset(&g_shutter_press);
         g_grain_armed = 0u;
         g_hud_native_modal = g_hud_qmenu_req = 0u;
         g_ui_draw_lock = 0u;
@@ -7035,6 +7051,7 @@ static void gx9_sd_boot_task(u32 exinf)
         gx9_reset_key_filter_state();
         gx9_bat_filter_reset();
         gx9_post_mgr_reset(&g_post_mgr);
+        gx9_shutter_reset(&g_shutter_press);
         g_grain_armed = 0u;
         g_hud_native_modal = g_hud_qmenu_req = 0u;
         g_ui_draw_lock = 0u;
@@ -7160,6 +7177,7 @@ int gx9_sd_entry(void *arg)
         gx9_reset_key_filter_state();
         gx9_bat_filter_reset();
         gx9_post_mgr_reset(&g_post_mgr);
+        gx9_shutter_reset(&g_shutter_press);
         g_grain_armed = 0u;
         g_hud_native_modal = g_hud_qmenu_req = 0u;
         g_ldr.open = 0u;

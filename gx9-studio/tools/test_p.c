@@ -497,11 +497,56 @@ static void test_p5_stamp_ring_and_worker_busy(void)
     assert(m.worker_active == 0u && m.worker_skipped == 0u);
 }
 
+/* Test 4 (P1): S-mode + real flash + moving subject single-shot (>=220ms AF/flash lag) MUST NOT skip
+ * grain/frame, while continuous burst (2nd+ shot while shutter stays held) STILL engages burst guard! */
+static void test_p1_shutter_hold_and_skip_reasons(void)
+{
+    gx9_post_mgr_t m;
+    gx9_shutter_press_t sp;
+    gx9_post_mgr_reset(&m);
+    gx9_shutter_reset(&sp);
+
+    /* User presses full shutter at t=1000; AF-C tracking + TTL pre-flash + readout takes 450ms!
+     * Finger is STILL on full shutter at t=1450 when CHK0 fires. */
+    gx9_shutter_update(&sp, 1, 1000u);
+    assert(gx9_shutter_is_burst_hold(&sp, 1) == 0);
+    assert(gx9_post_mgr_on_req(&m, 0x30010000u, 0u, 0u, 1u, 1450u, 1,
+                               gx9_shutter_is_burst_hold(&sp, 1)) == 1);
+    assert(m.last_skip_reason == GX9_SKIP_NONE);
+    gx9_shutter_note_shot(&sp, 1);
+
+    /* Review CHK1 for Shot 1 arrives at t=1500 (same req, cur_kind==2) -> stays armed! */
+    assert(gx9_post_mgr_on_req(&m, 0x30010000u, 2u, 0u, 1u, 1500u, 1,
+                               gx9_shutter_is_burst_hold(&sp, 1)) == 0);
+    assert(m.last_skip_reason == GX9_SKIP_OUR_RECHECK && m.armed == 1u);
+
+    /* Burst Shot 2 fires at t=2400 (>800ms later!) while full shutter is STILL continuously held! */
+    assert(gx9_shutter_is_burst_hold(&sp, 1) == 1);
+    assert(gx9_post_mgr_on_req(&m, 0x30020000u, 0u, 0u, 1u, 2400u, 1,
+                               gx9_shutter_is_burst_hold(&sp, 1)) == 0);
+    assert(m.last_skip_reason == GX9_SKIP_BURST_GUARD);
+
+    /* User releases shutter, waits, takes another single shot with 600ms flash lag -> MUST stamp! */
+    gx9_shutter_update(&sp, 0, 2500u);
+    assert(gx9_shutter_is_burst_hold(&sp, 0) == 0);
+    gx9_shutter_update(&sp, 1, 4000u);
+    assert(gx9_shutter_is_burst_hold(&sp, 1) == 0);
+    assert(gx9_post_mgr_on_req(&m, 0x30030000u, 0u, 0u, 1u, 4600u, 1,
+                               gx9_shutter_is_burst_hold(&sp, 1)) == 1);
+    assert(m.last_skip_reason == GX9_SKIP_NONE);
+
+    /* Digital Zoom / EX-Tele (req+0x23c != 0): records GX9_SKIP_ALT_23C, defers disarm if worker busy */
+    assert(gx9_post_mgr_can_skip(&m, 4610u, 1) == 1u);
+    assert(gx9_post_mgr_on_req(&m, 0x30040000u, 0u, 1u, 1u, 4620u, 1, 0) == 0);
+    assert(m.last_skip_reason == GX9_SKIP_ALT_23C && m.armed == 1u && m.disarm_pending == 1u);
+}
+
 int main(void)
 {
     test_p5_stack_full_req();
     test_p5_sequences_and_pixel_match();
     test_p5_stamp_ring_and_worker_busy();
-    puts("PASS test_p (P5 stack/full_req, ordered/interleaved/missing/dup/cancel/disarm/OOB, stamp-ring)");
+    test_p1_shutter_hold_and_skip_reasons();
+    puts("PASS test_p (P5 + P1 regressions)");
     return 0;
 }

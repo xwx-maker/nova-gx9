@@ -31,6 +31,62 @@ static int gx9_capture_busy(capture_guard_t *guard, u32 layout, u32 now, int hel
 #define GX9_WORKER_TIMEOUT_MS  4000u
 
 enum {
+    GX9_SKIP_NONE        = 0u,
+    GX9_SKIP_POST_OFF    = 1u,
+    GX9_SKIP_ALT_23C     = 2u,
+    GX9_SKIP_OEM_FILTER  = 3u,
+    GX9_SKIP_BURST_GUARD = 4u,
+    GX9_SKIP_WORKER_BUSY = 5u,
+    GX9_SKIP_OUR_RECHECK = 6u,
+};
+
+/* P1 fix: count shots within a single continuous full-shutter press rather than using a fixed 220ms
+ * timer, so a single shot delayed >=220ms by AF-C/moving-subject tracking + TTL pre-flash + readout
+ * is NEVER misclassified as a burst! Only the 2nd+ shot while full shutter stays held triggers burst. */
+typedef struct {
+    volatile u32 held;
+    volatile u32 shots_in_press;
+    volatile u32 press_tick;
+} gx9_shutter_press_t;
+
+static void gx9_shutter_reset(gx9_shutter_press_t *sp)
+{
+    if (!sp) return;
+    sp->held = 0u;
+    sp->shots_in_press = 0u;
+    sp->press_tick = 0u;
+}
+
+static void gx9_shutter_update(gx9_shutter_press_t *sp, int full_down, u32 now)
+{
+    if (!sp) return;
+    if (full_down) {
+        if (!sp->held) {
+            sp->held = 1u;
+            sp->shots_in_press = 0u;
+            sp->press_tick = now;
+        }
+    } else {
+        sp->held = 0u;
+        sp->shots_in_press = 0u;
+    }
+}
+
+static int gx9_shutter_is_burst_hold(const gx9_shutter_press_t *sp, int full_down)
+{
+    if (!sp || !full_down) return 0;
+    return (sp->held && sp->shots_in_press >= 1u) ? 1 : 0;
+}
+
+static void gx9_shutter_note_shot(gx9_shutter_press_t *sp, int full_down)
+{
+    if (!sp) return;
+    if (full_down && sp->held) {
+        if (sp->shots_in_press < 255u) sp->shots_in_press++;
+    }
+}
+
+enum {
     GX9_GAL_NONE           = 0u,
     GX9_GAL_SINGLE         = 1u,
     GX9_GAL_PORTRAIT_2B    = 2u,
@@ -105,6 +161,7 @@ typedef struct {
     volatile u32      worker_skipped;
     volatile u32      worker_tick;
     volatile u32      disarm_pending;
+    volatile u32      last_skip_reason;
     u32               shot_seq;
 } gx9_post_mgr_t;
 
@@ -209,11 +266,13 @@ static int gx9_post_mgr_on_req(gx9_post_mgr_t *m, u32 req_id, u32 cur_kind, u32 
 {
     if (!m) return 0;
     if (req_id == 0u || !post_active) {
+        m->last_skip_reason = GX9_SKIP_POST_OFF;
         gx9_post_mgr_request_disarm(m, now);
         return 0;
     }
     if (alt_val != 0u) {
         /* Digital zoom / alt path active: do not stamp, but never disarm an in-flight worker! */
+        m->last_skip_reason = GX9_SKIP_ALT_23C;
         gx9_post_mgr_request_disarm(m, now);
         return 0;
     }
@@ -221,9 +280,11 @@ static int gx9_post_mgr_on_req(gx9_post_mgr_t *m, u32 req_id, u32 cur_kind, u32 
         if (cur_kind == 2u && gx9_stamp_lookup(&m->stamps, req_id, now)) {
             m->armed = 1u;
             m->disarm_pending = 0u;
+            m->last_skip_reason = GX9_SKIP_OUR_RECHECK;
             return 0; /* Already stamped by us (e.g. CHK1 review after CHK0 full-res) */
         }
         /* Genuine OEM creative filter: defer disarm if our own worker is still mid-flight */
+        m->last_skip_reason = GX9_SKIP_OEM_FILTER;
         gx9_post_mgr_request_disarm(m, now);
         return 0;
     }
@@ -231,11 +292,13 @@ static int gx9_post_mgr_on_req(gx9_post_mgr_t *m, u32 req_id, u32 cur_kind, u32 
     if (gx9_capture_busy(&m->guard, layout, now, held_burst || busy)) {
         /* Fast repeat / burst / worker busy: leave OEM req untouched (fast-path JPEG + 3D LUT),
          * and preserve armed state for any earlier in-flight stamped job. */
+        m->last_skip_reason = busy ? GX9_SKIP_WORKER_BUSY : GX9_SKIP_BURST_GUARD;
         return 0;
     }
     gx9_stamp_record(&m->stamps, req_id, layout, now);
     m->armed = 1u;
     m->disarm_pending = 0u;
+    m->last_skip_reason = GX9_SKIP_NONE;
     return 1;
 }
 
