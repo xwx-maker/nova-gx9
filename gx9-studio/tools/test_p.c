@@ -688,6 +688,138 @@ static void test_p6_qmenu_dual_buffer_and_zones(void)
     assert(gx9_qmenu_modal_step(1u, 0u, 0u, 1, &streak) == 0u && streak == 0u);
 }
 
+static void test_p2_bottom_swipe_and_2d_level(void)
+{
+    /* 1. Mode cycle: EDGE -> 2D -> OFF -> EDGE */
+    u8 mode = GX9_LEVEL_MODE_EDGE;
+    mode = gx9_level_mode_cycle(mode); assert(mode == GX9_LEVEL_MODE_2D);
+    mode = gx9_level_mode_cycle(mode); assert(mode == GX9_LEVEL_MODE_OFF);
+    mode = gx9_level_mode_cycle(mode); assert(mode == GX9_LEVEL_MODE_EDGE);
+    mode = gx9_level_mode_cycle(mode); assert(mode == GX9_LEVEL_MODE_2D);
+
+    /* 2. Bottom-edge swipe-up gesture: exactly 1 trigger on release, zero conflict */
+    gx9_bot_swipe_t g;
+    memset(&g, 0, sizeof(g));
+    int sw = 0;
+    /* Slow drag up -> 0 during drag, 1 on lift (st=2) */
+    assert(gx9_bot_swipe_feed(&g, 1u, 420, 464, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 3u, 422, 430, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 3u, 424, 395, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 3u, 425, 340, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 2u, 425, 340, 0, &sw) == 1 && sw == 1);
+    /* Extra stray st=0 after release must NOT re-trigger! */
+    assert(gx9_bot_swipe_feed(&g, 0u, 0, 0, 0, &sw) == 0);
+
+    /* Release via st=0 (0,0 coords) after armed drag -> fires once */
+    assert(gx9_bot_swipe_feed(&g, 1u, 300, 462, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 3u, 305, 395, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 0u, 0,   0,   0, &sw) == 1 && sw == 1);
+
+    /* Fast flick (st=1 -> st=2 directly) -> fires once */
+    assert(gx9_bot_swipe_feed(&g, 1u, 520, 466, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 2u, 524, 402, 0, &sw) == 1 && sw == 1);
+
+    /* Drag up then back down -> cancelled cleanly (0 triggers) */
+    assert(gx9_bot_swipe_feed(&g, 1u, 420, 464, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 3u, 420, 390, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 3u, 420, 456, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 2u, 420, 456, 0, &sw) == 0 && sw == 1);
+
+    /* Short tap on bottom bar -> 0 triggers */
+    assert(gx9_bot_swipe_feed(&g, 1u, 420, 460, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 2u, 420, 455, 0, &sw) == 0 && sw == 1);
+
+    /* Horizontal swipe on bottom bar -> cancelled, 0 triggers */
+    assert(gx9_bot_swipe_feed(&g, 1u, 300, 460, 0, &sw) == 0 && sw == 1);
+    assert(gx9_bot_swipe_feed(&g, 3u, 420, 450, 0, &sw) == 0);
+    assert(gx9_bot_swipe_feed(&g, 2u, 480, 440, 0, &sw) == 0);
+
+    /* Center touch (Touch-AF / Touch-Shutter) -> NOT swallowed, 0 triggers */
+    assert(gx9_bot_swipe_feed(&g, 1u, 432, 320, 0, &sw) == 0 && sw == 0);
+    assert(gx9_bot_swipe_feed(&g, 3u, 432, 200, 0, &sw) == 0 && sw == 0);
+    assert(gx9_bot_swipe_feed(&g, 2u, 432, 180, 0, &sw) == 0 && sw == 0);
+
+    /* Left/Right bezel & expanded Fn drawer yield -> NOT swallowed, 0 triggers */
+    assert(gx9_bot_swipe_feed(&g, 1u, 24,  460, 0, &sw) == 0 && sw == 0);
+    assert(gx9_bot_swipe_feed(&g, 1u, 820, 460, 0, &sw) == 0 && sw == 0);
+    assert(gx9_bot_swipe_feed(&g, 1u, 730, 460, 1, &sw) == 0 && sw == 0);
+
+    /* 3. 2D Spirit Level: bounding rect containment, partial-rect exactness, level-lock green, Q-Menu safety */
+    u32 *fb_full = calloc(864u * 480u, 4u);
+    u32 *fb_part = calloc(200u * 200u, 4u);
+    assert(fb_full && fb_part);
+
+    const u8 oris[4] = { 1u, 3u, 6u, 8u };
+    for (int oi = 0; oi < 4; oi++) {
+        for (int locked = 0; locked < 2; locked++) {
+            gx9_hud_state_t st;
+            memset(&st, 0, sizeof(st));
+            st.level_valid = 1;
+            st.level_ori   = oris[oi];
+            st.level_style = HUD_LEVEL_STYLE_2D;
+            st.roll10      = locked ? 2 : 95;
+            st.pitch10     = locked ? -3 : -70;
+            st.hud_grid    = HUD_GRID_OFF;
+
+            gx9_hud_render_full(&st, fb_full);
+            u32 rr[4], pr[4];
+            assert(gx9_hud_level_axis_rects(&st, rr, pr) == 1);
+            assert(rr[2] > 0u && rr[3] > 0u && pr[2] == 0u);
+
+            /* Verify ZERO 2D level pixels leak outside rr in center Live View (x=48..815, y=45..430) */
+            int inside_px = 0, green_px = 0;
+            for (u32 y = 45u; y < 430u; y++) {
+                for (u32 x = 48u; x < 816u; x++) {
+                    u32 p = fb_full[y * 864u + x];
+                    u32 a = p & 255u;
+                    int in_r = (x >= rr[0] && x < rr[0] + rr[2] && y >= rr[1] && y < rr[1] + rr[3]);
+                    if (!in_r) {
+                        assert(a == 0u);
+                    } else if (a > 0u) {
+                        inside_px++;
+                        u32 r = (p >> 24) & 255u, gg = (p >> 16) & 255u, b = (p >> 8) & 255u;
+                        if (gg > 180u && r < 100u && b < 120u) green_px++;
+                    }
+                }
+            }
+            assert(inside_px >= 250);
+            if (locked) assert(green_px >= 180);
+            else        assert(green_px == 0);
+
+            /* Partial-rect render matches full-frame render pixel-for-pixel inside rr! */
+            gx9_hud_render_level_rect(&st, rr[0], rr[1], rr[2], rr[3], fb_part);
+            for (u32 ly = 0u; ly < rr[3]; ly++) {
+                for (u32 lx = 0u; lx < rr[2]; lx++) {
+                    assert(fb_part[ly * rr[2] + lx] == fb_full[(rr[1] + ly) * 864u + (rr[0] + lx)]);
+                }
+            }
+
+            /* Verify 2D spirit level NEVER false-triggers Q-Menu detector! */
+            u32 h0 = 0u, h1 = 0u, h2 = 0u;
+            for (u32 y = 86u; y <= 298u; y += 26u)
+                for (u32 x = 140u; x <= 700u; x += 40u) {
+                    u32 p = fb_full[y * 864u + x];
+                    if ((p & 255u) >= 72u && ((p >> 24) >= 20u || ((p >> 16) & 255u) >= 20u || ((p >> 8) & 255u) >= 20u)) h0++;
+                }
+            for (u32 y = 344u; y <= 418u; y += 22u)
+                for (u32 x = 160u; x <= 700u; x += 40u) {
+                    u32 p = fb_full[y * 864u + x];
+                    if ((p & 255u) >= 72u && ((p >> 24) >= 20u || ((p >> 16) & 255u) >= 20u || ((p >> 8) & 255u) >= 20u)) h1++;
+                }
+            for (u32 y = 50u; y <= 78u; y += 14u)
+                for (u32 x = 120u; x <= 740u; x += 40u) {
+                    u32 p = fb_full[y * 864u + x];
+                    if ((p & 255u) >= 72u && ((p >> 24) >= 20u || ((p >> 16) & 255u) >= 20u || ((p >> 8) & 255u) >= 20u)) h2++;
+                }
+            u32 ueff = (h0 >= h2) ? h0 : h2;
+            assert(gx9_qmenu_visible(ueff, h1, 0u) == 0u);
+            assert(h1 == 0u && h2 == 0u && h0 < 8u);
+        }
+    }
+    free(fb_part);
+    free(fb_full);
+}
+
 int main(void)
 {
     test_p5_stack_full_req();
@@ -696,6 +828,7 @@ int main(void)
     test_p1_shutter_hold_and_skip_reasons();
     test_p4_flash_and_wb_shift();
     test_p6_qmenu_dual_buffer_and_zones();
-    puts("PASS test_p (P5 + P1 + P4 + P6 regressions)");
+    test_p2_bottom_swipe_and_2d_level();
+    puts("PASS test_p (P5 + P1 + P4 + P6 + P2 regressions)");
     return 0;
 }

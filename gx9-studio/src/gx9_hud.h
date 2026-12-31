@@ -59,6 +59,11 @@ enum {
 };
 #endif
 
+enum {
+    HUD_LEVEL_STYLE_EDGE = 0, /* Existing minimalist edge spirit level (default when level_valid==1) */
+    HUD_LEVEL_STYLE_2D   = 1  /* Minimalist 2D spirit level (simultaneous roll + pitch + level-lock) */
+};
+
 typedef struct {
     u8  lut_enabled;
     u8  wm_enabled;
@@ -76,6 +81,7 @@ typedef struct {
     u8  preserve_fn;    /* 1 = keep x=800..863, y=200..439 transparent for Panasonic's 3 native Fn tabs */
     u8  fn_drawer_open; /* 1 = native Fn4..Fn8 / right touch drawer expanded -> yield x=708..863 across y=0..479! */
     u8  level_ori;      /* EXIF orientation for HUD level: 1=land, 3=land180, 6=port CW, 8=port CCW */
+    u8  level_style;    /* HUD_LEVEL_STYLE_EDGE (0) or HUD_LEVEL_STYLE_2D (1) */
     u8  hud_grid;       /* HUD_GRID_* composition grid overlay */
     i8  wb_ab;          /* Live WB shift A/B (-9..+9: >0=A Amber, <0=B Blue, 0=none) */
     i8  wb_gm;          /* Live WB shift G/M (-9..+9: >0=G Green, <0=M Magenta, 0=none) */

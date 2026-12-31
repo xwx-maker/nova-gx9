@@ -106,6 +106,7 @@ static inline u32 gx9_hud_state_sig(const gx9_hud_state_t *st)
                      ((u32)st->is_stabilized << 16) | ((u32)st->hud_grid << 24));
     GX9_HUD_HASH_U32((u32)(u8)st->wb_ab | ((u32)(u8)st->wb_gm << 8) |
                      ((u32)st->fn_drawer_open << 16) | ((u32)st->preserve_fn << 24));
+    GX9_HUD_HASH_U32((u32)st->level_style | ((u32)(st->level_valid ? 1u : 0u) << 8));
     GX9_HUD_HASH_U32(st->shots_left);
     GX9_HUD_HASH_U32((u32)(u16)st->exif.av_apex256 | ((u32)(u16)st->exif.tv_apex256 << 16));
     GX9_HUD_HASH_U32(st->exif.iso ^ ((u32)st->exif.av_ok << 28) ^ ((u32)st->exif.tv_ok << 29) ^ ((u32)st->exif.iso_ok << 30));
@@ -178,6 +179,81 @@ static inline void gx9_read_dials(volatile u8 *evt, int *front, int *rear)
 static inline u8 gx9_qmenu_visible(u32 upper, u32 lower, u8 recent)
 {
     return (upper >= 12 && lower >= 10) || (recent && lower >= 8);
+}
+
+/* P2: Bottom-edge swipe-up spirit level mode cycle (EDGE -> 2D -> OFF -> EDGE) */
+enum {
+    GX9_LEVEL_MODE_OFF  = 0u,
+    GX9_LEVEL_MODE_EDGE = 1u,
+    GX9_LEVEL_MODE_2D   = 2u
+};
+
+static inline u8 gx9_level_mode_cycle(u8 cur)
+{
+    if (cur == GX9_LEVEL_MODE_EDGE) return GX9_LEVEL_MODE_2D;
+    if (cur == GX9_LEVEL_MODE_2D)   return GX9_LEVEL_MODE_OFF;
+    return GX9_LEVEL_MODE_EDGE;
+}
+
+typedef struct {
+    u8  active; /* 1 = tracking touch started inside bottom bezel */
+    u8  armed;  /* 1 = upward swipe threshold reached; waits for finger lift to trigger once */
+    u8  fired;  /* 1 = already triggered for this touch sequence */
+    u8  pad;
+    i16 x0;
+    i16 y0;
+} gx9_bot_swipe_t;
+
+/* Bottom-edge swipe-up gesture detector for P2:
+ *   - Guard zone: y >= 434 (bottom 46px strip), x in [80 .. (fn_open ? 690 : 780)]
+ *     (strictly clear of top/left/right gestures, native Fn tabs, and center Touch-AF/Touch-Shutter).
+ *   - Cancels on downward/horizontal drag.
+ *   - Fires EXACTLY ONCE on finger lift (st == 2 or st == 0) when upward travel >= 48px and vertically dominant. */
+static inline int gx9_bot_swipe_feed(volatile gx9_bot_swipe_t *g, u32 st, int x, int y,
+                                     int fn_open, int *swallow_out)
+{
+    if (swallow_out) *swallow_out = 0;
+    if (!g) return 0;
+    if (st == 1u) {
+        g->active = 0u;
+        g->armed  = 0u;
+        g->fired  = 0u;
+        int xmax = fn_open ? 690 : 780;
+        if (y >= 434 && x >= 80 && x <= xmax) {
+            g->active = 1u;
+            g->x0 = (i16)x;
+            g->y0 = (i16)y;
+            if (swallow_out) *swallow_out = 1;
+        }
+        return 0;
+    }
+    if (!g->active) return 0;
+    int dx  = x - (int)g->x0;
+    int adx = (dx < 0) ? -dx : dx;
+    int up  = (int)g->y0 - y;
+    if (st == 3u) {
+        if (up < -24 || (adx > 72 && adx > up)) {
+            g->active = 0u;
+            g->armed  = 0u;
+            return 0;
+        }
+        g->armed = (up >= 48 && adx <= 96 && up >= adx * 2) ? 1u : 0u;
+        if (swallow_out) *swallow_out = 1;
+        return 0;
+    }
+    if (st == 2u || st == 0u) {
+        int ok = (st == 2u) ? (up >= 48 && adx <= 96 && up >= adx * 2) : (g->armed != 0u);
+        int trig = 0;
+        if (!g->fired && ok) {
+            g->fired = 1u;
+            trig = 1;
+        }
+        g->active = 0u;
+        g->armed  = 0u;
+        if (swallow_out) *swallow_out = 1;
+        return trig;
+    }
+    return 0;
 }
 
 /* Only arm on a real Fn1 up/down press. No catch-up bursts after a delayed UI tick. */

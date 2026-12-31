@@ -56,6 +56,7 @@ static edge_angles edge;
 #define EV_CLOSE_MENU   0x10000000u
 #define EV_OPEN_PEEK    0x01000000u
 #define EV_CAL_DISP_LONG 0x81000001u
+#define EV_CYCLE_LEVEL   0x81000002u
 #define EV_OPEN_CTRL    0x00800000u
 #define EV_OPEN_DUAL    0x00040000u
 
@@ -321,8 +322,10 @@ static gx9_ctrl_state_t g_ctrl;
 static volatile u32 dial_raw[24],dial_decode[24],dial_count;
 static gx9_lv_gest_t    g_lv_gest;
 static gx9_drag_gest_t  g_drag;
+static gx9_bot_swipe_t  g_bot_swipe;
 static u16              g_drag_last_prog;
 static u8               g_drag_inited;
+static volatile u8      g_hud_level_mode; /* GX9_LEVEL_MODE_OFF / EDGE / 2D */
 static i16              g_dual_peek_x0;
 static u8               g_dual_peek_down;
 static gx9_strength_hold_t g_strength_hold;
@@ -563,6 +566,7 @@ static void init_default_prefs(void)
 
     g_ui.logo=0;
     g_ui.hud_level_on = 1u;
+    g_hud_level_mode  = GX9_LEVEL_MODE_EDGE;
     g_ui.hud_grid = HUD_GRID_OFF;g_ui.bind_map=3;
     g_wm.enabled = 0u;
     g_wm.style   = WM_STYLE_WHITE_BAR;
@@ -928,6 +932,7 @@ int gx9_touch_after(int r, volatile void *t_ptr)
         g_touch_dbg_ok = 1u;
     }
     int mine = ((g_ldr.open || g_ctrl.active) && g_prefs.touch_on && !g_ldr.disabled_session) ? 1 : 0;
+    if (mine) { g_bot_swipe.active = 0u; g_bot_swipe.armed = 0u; }
     /* Swallow tail of an edge swipe that just opened NOVA or Control Center until finger lifts */
     if (r && t->st==1u) g_lv_gest.fired=0u;
     if (g_lv_gest.fired) {
@@ -948,6 +953,11 @@ int gx9_touch_after(int r, volatile void *t_ptr)
     }
 
     /* Abort any untriggered drag if OEM Q.MENU / modal or shutter became active */
+    if (!mine && (g_hud_native_modal || g_hud_qmenu_req ||
+        (g_ldr.raw_keys & (GX9_K_SHUTTER_HALF | GX9_K_SHUTTER_FULL)))) {
+        g_bot_swipe.active = 0u;
+        g_bot_swipe.armed  = 0u;
+    }
     if (!mine && g_drag.active == 1u &&
         (g_hud_native_modal || g_hud_qmenu_req || (g_ldr.raw_keys & (GX9_K_SHUTTER_HALF | GX9_K_SHUTTER_FULL)))) {
         int was_started = (g_drag.started != 0u);
@@ -987,8 +997,21 @@ int gx9_touch_after(int r, volatile void *t_ptr)
         int swallow = 0;
         (void)gx9_drag_gest_feed_ex(&g_drag, st, (int)ox, (int)oy, fn_open, &swallow);
         if (swallow) {
+            g_bot_swipe.active = 0u;
+            g_bot_swipe.armed  = 0u;
             g_touch_hold = (st == 1u || st == 3u) ? 1u : 0u;
             return 0;
+        }
+        /* P2: Bottom-edge swipe-up in Custom HUD plain Live View cycles spirit level (EDGE -> 2D -> OFF -> EDGE) on release */
+        if (g_prefs.custom_hud_on && !g_drag.active) {
+            int bot_swallow = 0;
+            if (gx9_bot_swipe_feed(&g_bot_swipe, st, (int)ox, (int)oy, fn_open, &bot_swallow)) {
+                q_push(EV_CYCLE_LEVEL);
+            }
+            if (bot_swallow) {
+                g_touch_hold = (st == 1u || st == 3u) ? 1u : 0u;
+                return 0;
+            }
         }
     }
 
@@ -1389,6 +1412,7 @@ static int gx9_load_cfg_path(const char *path)
         g_wm = io->wm;
         g_ui.logo=(io->version==CFG_VER && (io->reserved_ovl & 0xfeu)==0x4cu);
         g_ui.hud_level_on = ((io->reserved_ovl & 0x01u) == 0u) ? 1u : 0u;
+        g_hud_level_mode  = g_ui.hud_level_on ? GX9_LEVEL_MODE_EDGE : GX9_LEVEL_MODE_OFF;
         if (migrated_v9) {
             if (g_wm.ap_idx == 0u && g_wm.tv_idx == 0u && g_wm.iso_idx == 0u) {
                 g_wm.ap_idx  = WM_EXIF_AUTO;
@@ -1924,8 +1948,9 @@ static void gx9_level_poll_now(u32 now)
     g_level_poll_tick=now;
     gx9_poll_live_accel(1);
     u32 irq=irq_lock();
-    g_hud_st.level_ori=(u8)edge.ori;
-    g_hud_st.level_valid=g_ui.hud_level_on && edge.ori;
+    g_hud_st.level_ori   = (u8)edge.ori;
+    g_hud_st.level_style = (g_hud_level_mode == GX9_LEVEL_MODE_2D) ? HUD_LEVEL_STYLE_2D : HUD_LEVEL_STYLE_EDGE;
+    g_hud_st.level_valid = g_ui.hud_level_on && edge.ori;
     g_hud_st.roll10=edge.x;
     g_hud_st.pitch10=edge.y;
     irq_restore(irq);
@@ -2051,8 +2076,9 @@ static void gx9_hud_refresh_state(void)
     gx9_sample_live_exif(&g_hud_st.exif, (const u8 *)0);
     gx9_get_disp_geom(&g_disp_cur);
 
-    g_hud_st.level_valid=(g_ui.hud_level_on && edge.ori!=0) ? 1 : 0;
-    g_hud_st.level_ori=(u8)edge.ori;
+    g_hud_st.level_valid = (g_ui.hud_level_on && edge.ori != 0) ? 1 : 0;
+    g_hud_st.level_ori   = (u8)edge.ori;
+    g_hud_st.level_style = (g_hud_level_mode == GX9_LEVEL_MODE_2D) ? HUD_LEVEL_STYLE_2D : HUD_LEVEL_STYLE_EDGE;
     g_hud_st.hud_grid=g_ui.hud_grid;
     g_hud_st.roll10=edge.x;
     g_hud_st.pitch10=edge.y;
@@ -2490,9 +2516,14 @@ static void gx9_paint_level_axis_locked(u32 target_fb, const u32 rect[4])
     if (target_fb != GX9_OSD0 && target_fb != GX9_OSD1) return;
     if (g_hud_native_modal || g_hud_qmenu_req == 1u) return;
     if (g_disp_cur.is_1to1) {
-        if (rect[2] * rect[3] * 4u > sizeof(g_band_buf)) return;
-        gx9_hud_render_level_rect(&g_hud_st, rect[0], rect[1], rect[2], rect[3], &g_band_buf[0][0]);
-        gx9_osd_blit_cached(target_fb, rect[0], rect[1], rect[2], rect[3], &g_band_buf[0][0], rect[2]);
+        u32 cap_px = UI_BAND_H * UI_SCR_W;
+        u32 max_h  = cap_px / rect[2];
+        if (max_h == 0u) return;
+        for (u32 y = 0u; y < rect[3]; y += max_h) {
+            u32 sh = (rect[3] - y < max_h) ? (rect[3] - y) : max_h;
+            gx9_hud_render_level_rect(&g_hud_st, rect[0], rect[1] + y, rect[2], sh, &g_band_buf[0][0]);
+            gx9_osd_blit_cached(target_fb, rect[0], rect[1] + y, rect[2], sh, &g_band_buf[0][0], rect[2]);
+        }
     } else {
         u32 y0 = rect[1] & ~(UI_BAND_H - 1u);
         u32 y1 = (rect[1] + rect[3] + UI_BAND_H - 1u) & ~(UI_BAND_H - 1u);
@@ -4504,7 +4535,9 @@ static void assist_step(u32 row, int step)
         gx9_build_graded_lut();
     } else if (row == 3u) {
         g_ui.hud_level_on ^= 1u;
+        g_hud_level_mode = g_ui.hud_level_on ? GX9_LEVEL_MODE_EDGE : GX9_LEVEL_MODE_OFF;
         if (!g_ui.hud_level_on) edge.ori = 0;
+        gx9_level_invalidate_front();
     } else if (row == 4u) {
         g_ui.grid_row = (g_ui.hud_grid < HUD_GRID_COUNT) ? g_ui.hud_grid : 0u;
         g_ui.page = UI_PAGE_GRID;
@@ -5266,7 +5299,7 @@ static int gx9_ldr_step(void)
     int force_clear = 0;
     int lr = 0, ud = 0, fdial = 0, rdial = 0;
     int btn_set = 0, btn_del = 0, btn_disp = 0, btn_disp_long = 0, btn_afae = 0, btn_fn1 = 0;
-    int do_open = 0, do_open_peek = 0, do_open_ctrl = 0, do_open_dual = 0, do_close = 0;
+    int do_open = 0, do_open_peek = 0, do_open_ctrl = 0, do_open_dual = 0, do_close = 0, do_cycle_level = 0;
 
     /* Coalesce queued dial ticks, directional inputs & touch packets for butter-smooth GX9 response */
     int touch_seen = 0, touch_x = 0, touch_y = 0, touch_st = 0;
@@ -5277,6 +5310,7 @@ static int gx9_ldr_step(void)
         else if (ev == EV_OPEN_DUAL)         do_open_dual = 1;
         else if (ev == EV_CLOSE_MENU)        do_close = 1;
         else if (ev == EV_CAL_DISP_LONG)     btn_disp_long = 1;
+        else if (ev == EV_CYCLE_LEVEL)       do_cycle_level++;
         else if (ev & EV_TOUCH_FLAG) {
             touch_st = (int)((ev >> 24) & 3u);
             touch_x  = (int)((ev >> 12) & 0xfffu);
@@ -5496,6 +5530,25 @@ static int gx9_ldr_step(void)
             }
             return 1;
         }
+    }
+
+    if (do_cycle_level > 0 && !g_ldr.open && !g_ctrl.active && !g_hud_native_modal &&
+        g_prefs.custom_hud_on && gx9_st_plain_liveview()) {
+        for (int ci = 0; ci < do_cycle_level; ci++) {
+            g_hud_level_mode = gx9_level_mode_cycle(g_hud_level_mode);
+        }
+        g_ui.hud_level_on = (g_hud_level_mode != GX9_LEVEL_MODE_OFF) ? 1u : 0u;
+        if (!g_ui.hud_level_on) {
+            edge.ori = 0;
+        } else if (!edge.ori) {
+            g_level_poll_tick = 0u;
+            gx9_level_poll_now(now);
+        }
+        g_hud_st.level_style = (g_hud_level_mode == GX9_LEVEL_MODE_2D) ? HUD_LEVEL_STYLE_2D : HUD_LEVEL_STYLE_EDGE;
+        g_hud_st.level_valid = (g_ui.hud_level_on && edge.ori != 0) ? 1 : 0;
+        gx9_level_invalidate_front();
+        g_cfg_dirty = 1u;
+        g_cfg_wait_ticks = 0u;
     }
 
     if (do_open) {
@@ -6377,8 +6430,12 @@ static int gx9_ldr_step(void)
                         int chg_r = (g_hud_st.roll10  != g_level_front_r10);
                         int chg_p = (g_hud_st.pitch10 != g_level_front_p10);
                         if (gx9_hud_level_axis_rects(&g_hud_st, rr, pr)) {
-                            if (chg_r && rr[2] > 0u) gx9_paint_level_axis_locked(front, rr);
-                            if (chg_p && pr[2] > 0u) gx9_paint_level_axis_locked(front, pr);
+                            if (g_hud_st.level_style == HUD_LEVEL_STYLE_2D) {
+                                if (rr[2] > 0u) gx9_paint_level_axis_locked(front, rr);
+                            } else {
+                                if (chg_r && rr[2] > 0u) gx9_paint_level_axis_locked(front, rr);
+                                if (chg_p && pr[2] > 0u) gx9_paint_level_axis_locked(front, pr);
+                            }
                             g_level_front_r10 = g_hud_st.roll10;
                             g_level_front_p10 = g_hud_st.pitch10;
                             g_last_level_paint_tick = now;

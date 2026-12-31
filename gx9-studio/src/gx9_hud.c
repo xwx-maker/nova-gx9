@@ -804,9 +804,124 @@ static void hud_draw_level_axis(const hud_cv_t *c, int cx, int cy, int lo_span, 
     }
 }
 
+/* Smooth 0.1-degree sin/cos in Q8 (-255..+255) for clamped [-450..+450] tenths of a degree (zero-FPU!). */
+static void hud_sincos_deg10(int deg10, int *sin_q8, int *cos_q8)
+{
+    int neg = (deg10 < 0);
+    int a10 = neg ? -deg10 : deg10;
+    if (a10 > 450) a10 = 450;
+    int d = a10 / 10;
+    int f = a10 % 10;
+    int s0 = (int)g_sin90_q8[d],      s1 = (int)g_sin90_q8[d + 1];
+    int c0 = (int)g_sin90_q8[90 - d], c1 = (int)g_sin90_q8[89 - d];
+    int s = (s0 * (10 - f) + s1 * f + 5) / 10;
+    int c = (c0 * (10 - f) + c1 * f + 5) / 10;
+    *sin_q8 = neg ? -s : s;
+    *cos_q8 = c;
+}
+
+/* Minimalist 2D Spirit Level (Simultaneous Roll + Pitch + Clear Level-Lock Indicator, All 4 Orientations) */
+static void hud_draw_spirit_level_2d(const hud_cv_t *c, const gx9_hud_state_t *st)
+{
+    const int cx = 432, cy = 240;
+    if (cy + 68 < c->ry || cy - 68 >= c->ry + c->rh) return;
+
+    int r_ok    = (st->roll10  >= -5 && st->roll10  <= 5);
+    int p_ok    = (st->pitch10 >= -5 && st->pitch10 <= 5);
+    int both_ok = (r_ok && p_ok);
+
+    u32 col_green  = HUD_RGBA(48, 209, 88, 255);
+    u32 col_white  = HUD_RGBA(252, 253, 255, 244);
+    u32 col_ref    = HUD_RGBA(252, 253, 255, 164);
+    u32 col_track  = HUD_RGBA(252, 253, 255, 96);
+    u32 col_shadow = HUD_RGBA(0, 0, 0, 140);
+
+    u32 col_roll   = r_ok    ? col_green : col_white;
+    u32 col_rref   = r_ok    ? col_green : col_ref;
+    u32 col_pitch  = p_ok    ? col_green : col_white;
+    u32 col_ptrack = p_ok    ? HUD_RGBA(48, 209, 88, 168) : col_track;
+    u32 col_ring   = both_ok ? col_green : ((r_ok || p_ok) ? col_white : col_ref);
+
+    int is_port = (st->level_ori == 6u || st->level_ori == 8u);
+    int rs = (st->level_ori == 3u || st->level_ori == 6u) ? -1 : 1;
+    int ps = (st->level_ori == 1u || st->level_ori == 0u || st->level_ori == 6u) ? -1 : 1;
+
+    int r_deg10 = r_ok ? 0 : (rs * st->roll10);
+    if (r_deg10 >  250) r_deg10 =  250;
+    if (r_deg10 < -250) r_deg10 = -250;
+    int sin_q8 = 0, cos_q8 = 255;
+    hud_sincos_deg10(r_deg10, &sin_q8, &cos_q8);
+
+    if (!is_port) {
+        /* 1) Subtle vertical pitch guide track */
+        hud_fill_rect(c, cx, cy - 46, 1, 29, col_ptrack);
+        hud_fill_rect(c, cx, cy + 18, 1, 29, col_ptrack);
+
+        /* 2) Fixed outer horizontal reference wings (roll=0 reference) */
+        hud_fill_rect(c, cx - 72, cy + 1, 22, 1, col_shadow);
+        hud_fill_rect(c, cx + 51, cy + 1, 22, 1, col_shadow);
+        hud_fill_rect(c, cx - 72, cy,     22, 1, col_rref);
+        hud_fill_rect(c, cx + 51, cy,     22, 1, col_rref);
+
+        /* 3) Rotating roll horizon wings (aspect-corrected 6:5 X stretch, central gap around ring) */
+        int dx0 = (20 * cos_q8 * 6) / (256 * 5);
+        int dy0 = (20 * sin_q8) / 256;
+        int dx1 = (38 * cos_q8 * 6) / (256 * 5);
+        int dy1 = (38 * sin_q8) / 256;
+        hud_aa_line(c, cx - dx1, cy - dy1 + 1, cx - dx0, cy - dy0 + 1, 176, col_shadow);
+        hud_aa_line(c, cx + dx0, cy + dy0 + 1, cx + dx1, cy + dy1 + 1, 176, col_shadow);
+        hud_aa_line(c, cx - dx1, cy - dy1,     cx - dx0, cy - dy0,     176, col_roll);
+        hud_aa_line(c, cx + dx0, cy + dy0,     cx + dx1, cy + dy1,     176, col_roll);
+
+        /* 4) Center target ring (+ subtle outer lock halo when BOTH axes are level!) */
+        if (both_ok) hud_aa_ring(c, cx, cy, 21, 17, HUD_RGBA(48, 209, 88, 156));
+        hud_aa_ring(c, cx, cy, 16, 13, col_ring);
+
+        /* 5) Live pitch indicator bubble + fine horizontal bar */
+        int py_off = p_ok ? 0 : (ps * hud_level_offset(st->pitch10, 40));
+        if (!p_ok) {
+            hud_fill_rect(c, cx - 12, cy + py_off + 1, 25, 1, col_shadow);
+            hud_fill_rect(c, cx - 12, cy + py_off,     25, 1, col_pitch);
+        }
+        hud_aa_fill_ellipse(c, cx, cy + py_off, 7, 6, col_pitch);
+    } else {
+        /* Portrait (CW ori==6 / CCW ori==8): physical horizon is vertical (Y), pitch is horizontal (X) */
+        hud_fill_rect(c, cx - 54, cy, 34, 1, col_ptrack);
+        hud_fill_rect(c, cx + 21, cy, 34, 1, col_ptrack);
+
+        hud_fill_rect(c, cx + 1, cy - 60, 1, 18, col_shadow);
+        hud_fill_rect(c, cx + 1, cy + 43, 1, 18, col_shadow);
+        hud_fill_rect(c, cx,     cy - 60, 1, 18, col_rref);
+        hud_fill_rect(c, cx,     cy + 43, 1, 18, col_rref);
+
+        int dx0 = -(18 * sin_q8 * 6) / (256 * 5);
+        int dy0 =  (18 * cos_q8) / 256;
+        int dx1 = -(36 * sin_q8 * 6) / (256 * 5);
+        int dy1 =  (36 * cos_q8) / 256;
+        hud_aa_line(c, cx - dx1 + 1, cy - dy1, cx - dx0 + 1, cy - dy0, 176, col_shadow);
+        hud_aa_line(c, cx + dx0 + 1, cy + dy0, cx + dx1 + 1, cy + dy1, 176, col_shadow);
+        hud_aa_line(c, cx - dx1,     cy - dy1, cx - dx0,     cy - dy0, 176, col_roll);
+        hud_aa_line(c, cx + dx0,     cy + dy0, cx + dx1,     cy + dy1, 176, col_roll);
+
+        if (both_ok) hud_aa_ring(c, cx, cy, 21, 17, HUD_RGBA(48, 209, 88, 156));
+        hud_aa_ring(c, cx, cy, 16, 13, col_ring);
+
+        int px_off = p_ok ? 0 : (ps * hud_level_offset(st->pitch10, 48));
+        if (!p_ok) {
+            hud_fill_rect(c, cx + px_off + 1, cy - 10, 1, 21, col_shadow);
+            hud_fill_rect(c, cx + px_off,     cy - 10, 1, 21, col_pitch);
+        }
+        hud_aa_fill_ellipse(c, cx + px_off, cy, 7, 6, col_pitch);
+    }
+}
+
 static void hud_draw_spirit_level(const hud_cv_t *c, const gx9_hud_state_t *st, int fn_open)
 {
     if (!st->level_valid) return;
+    if (st->level_style == HUD_LEVEL_STYLE_2D) {
+        hud_draw_spirit_level_2d(c, st);
+        return;
+    }
 
     int r_ok = (st->roll10 >= -5 && st->roll10 <= 5);
     int p_ok = (st->pitch10 >= -5 && st->pitch10 <= 5);
@@ -913,6 +1028,16 @@ int gx9_hud_level_axis_rects(const gx9_hud_state_t *st, u32 roll_rect[4], u32 pi
         if (pitch_rect) pitch_rect[i] = 0u;
     }
     if (!st || !st->level_valid) return 0;
+    if (st->level_style == HUD_LEVEL_STYLE_2D) {
+        if (roll_rect) {
+            if (st->level_ori == 6u || st->level_ori == 8u) {
+                roll_rect[0] = 372u; roll_rect[1] = 174u; roll_rect[2] = 120u; roll_rect[3] = 134u;
+            } else {
+                roll_rect[0] = 354u; roll_rect[1] = 188u; roll_rect[2] = 156u; roll_rect[3] = 106u;
+            }
+        }
+        return 1;
+    }
     int fn_open = (st->fn_drawer_open != 0u);
     if (st->level_ori == 8u) {
         if (roll_rect)  { roll_rect[0]  = 58u;  roll_rect[1]  = 69u;  roll_rect[2]  = 40u;  roll_rect[3]  = 343u; }
