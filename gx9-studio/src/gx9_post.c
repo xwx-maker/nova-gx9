@@ -328,6 +328,7 @@ void gx9_post_calc_gallery_orient(u32 w, u32 full_h, const gx9_wm_cfg_t *wm,
     out->inner_w = w; out->inner_h = full_h; out->bar_h = 0u;
     out->src_x_off = 0u; out->src_y_off = 0u; out->src_crop_w = w; out->src_crop_h = full_h;
     out->sym_two_band = 0u; out->y_step_q16 = 65536u; out->y_step_b1_q16 = 65536u;
+    out->split_y = full_h >> 1;
     if (!wm || !wm->enabled || w < 160u || full_h < 120u) return;
     if (!wm_style_has_frame(wm->style)) return;
 
@@ -397,9 +398,10 @@ void gx9_post_calc_gallery_orient(u32 w, u32 full_h, const gx9_wm_cfg_t *wm,
 
     u32 inner_w = (w - pad_x * 2u) & ~1u;
     u32 inner_h = (full_h - pad_t - bar_h) & ~1u;
-    u32 half_h  = full_h >> 1;
-    u32 use_2b  = (two_band_sym && ((full_h & 3u) == 0u) &&
-                   pad_t + 32u < half_h && bar_h + 32u < half_h) ? 1u : 0u;
+    u32 h1_even = (full_h >> 1) & ~1u;
+    u32 split_y = full_h - h1_even; /* Matches FW 0x0403b572 h0 exactly (== full_h>>1 when full_h%4==0) */
+    u32 use_2b  = (two_band_sym && ((full_h & 1u) == 0u) &&
+                   pad_t + 32u < split_y && bar_h + 32u < h1_even) ? 1u : 0u;
 
     u32 src_cw = w;
     u32 src_xo = 0u;
@@ -407,7 +409,10 @@ void gx9_post_calc_gallery_orient(u32 w, u32 full_h, const gx9_wm_cfg_t *wm,
 
     if (use_2b) {
         u32 x_step_full = (w << 16) / inner_w;
-        u32 y_step_max  = (half_h << 16) / (half_h - pad_t);
+        u32 y_step_max  = (split_y << 16) / (split_y - pad_t);
+        u32 b1_in = (pad_t + inner_h > split_y) ? (pad_t + inner_h - split_y) : 1u;
+        u32 y_step_b1_max = (h1_even << 16) / b1_in;
+        if (y_step_b1_max < y_step_max) y_step_max = y_step_b1_max;
         if (x_step_full <= y_step_max) {
             step_q16 = x_step_full;
             src_cw   = w;
@@ -444,12 +449,27 @@ void gx9_post_calc_gallery_orient(u32 w, u32 full_h, const gx9_wm_cfg_t *wm,
     out->sym_two_band  = use_2b;
     out->y_step_q16    = step_q16;
     out->y_step_b1_q16 = step_q16;
+    out->split_y       = split_y;
 }
 
 void gx9_post_calc_gallery(u32 w, u32 full_h, const gx9_wm_cfg_t *wm, int in_place, int two_band_sym,
                            gx9_gallery_geom_t *out)
 {
     gx9_post_calc_gallery_orient(w, full_h, wm, in_place, two_band_sym, WM_ORIENT_LANDSCAPE, out);
+}
+
+int gx9_post_gallery_band1_safe(const gx9_gallery_geom_t *g, u32 full_h, u32 h0)
+{
+    if (!g || !g->active || h0 >= full_h || g->inner_h == 0u) return 0;
+    if (g->sym_two_band) {
+        u32 sp = g->split_y ? g->split_y : (full_h >> 1);
+        return (sp == h0) ? 1 : 0;
+    }
+    u32 ay0 = (h0 > g->pad_t) ? h0 : g->pad_t;
+    if (ay0 >= g->pad_t + g->inner_h) return 1;
+    u32 src_ch = g->src_crop_h ? g->src_crop_h : full_h;
+    u32 sy0 = g->src_y_off + ((ay0 - g->pad_t) * src_ch) / g->inner_h;
+    return (sy0 >= h0) ? 1 : 0;
 }
 
 static void fast_fill_u8(u8 *dst, u8 val, u32 n)
@@ -476,7 +496,11 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
                                  const gx9_gallery_geom_t *g)
 {
     if (!src_y_buf || !src_c_buf || !dy || !g || !g->active || !wm ||
-        g->inner_w < 32u || g->inner_h < 32u || src_h == 0u) {
+        w < 2u || h == 0u || stride < w || src_stride < w ||
+        g->inner_w < 32u || g->inner_h < 32u || src_h == 0u ||
+        g->pad_x + g->inner_w > w || g->pad_t + g->inner_h > full_h ||
+        g->src_x_off + (g->src_crop_w ? g->src_crop_w : w) > w ||
+        band_y + h > full_h) {
         return 0;
     }
 
@@ -493,7 +517,7 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
     u32 x_step_q16 = (src_cw << 16) / iw;
     u32 y_step_b0  = g->y_step_q16 ? g->y_step_q16 : ((src_ch << 16) / ih);
     u32 y_step_b1  = g->y_step_b1_q16 ? g->y_step_b1_q16 : y_step_b0;
-    u32 half_h  = full_h >> 1;
+    u32 half_h  = g->split_y ? g->split_y : (full_h >> 1);
     u32 right_x = pad_x + iw;
     u32 right_w = (w > right_x) ? (w - right_x) : 0u;
     u32 bot_y   = pad_t + ih;
@@ -581,7 +605,8 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
                 oc_in[i + 1u] = src_c[sp + 1u];
                 cx_q16 += cstep;
             }
-            for (u32 i = safe_cw; i < iw; i += 2u) {
+            u32 iw_even = iw & ~1u;
+            for (u32 i = safe_cw; i < iw_even; i += 2u) {
                 oc_in[i]      = src_c[max_pair];
                 oc_in[i + 1u] = src_c[max_pair + 1u];
             }

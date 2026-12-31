@@ -36,6 +36,7 @@ static signed char g_lrow[2][(GRAIN_STRIP >> 1) + 8u];
 static signed char g_gauss[256];
 static u8          g_amp[256];
 static int         g_cur_sig = -1;
+static int         g_cur_scale = -1;
 
 const char *gx9_grain_name(u32 level)
 {
@@ -162,10 +163,11 @@ int gx9_grain_apply_band(const u8 *src, u8 *dst, u32 w, u32 h, u32 stride,
     int is_large = (level >= GX9_GRAIN_L_LOW) ? 1 : 0;
     u32 str_idx  = is_large ? (level - GX9_GRAIN_L_LOW) : (level - GX9_GRAIN_S_LOW);
     int sig      = is_large ? (int)g_sigma_lg[cls][str_idx] : (int)g_sigma[cls][str_idx];
-    if (sig != g_cur_sig) {
+    if (sig != g_cur_sig || grain_scale != g_cur_scale) {
         build_gauss_table(sig);
         build_amp_table();
         g_cur_sig = sig;
+        g_cur_scale = grain_scale;
     }
 
     int kc = (int)g_kern[cls][0];

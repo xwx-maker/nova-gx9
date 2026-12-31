@@ -97,6 +97,7 @@ typedef struct {
     u32 sym_two_band;  /* 1 = fallback independent 2-band mode when full_y unavailable */
     u32 y_step_q16;    /* Q16 vertical step (Band 0 or uniform) */
     u32 y_step_b1_q16; /* Q16 vertical step for Band 1 in fallback 2-band mode */
+    u32 split_y;       /* 2-band split row (0 => full_h >> 1) */
 } gx9_gallery_geom_t;
 
 /* Bind Hasselblad-style geometric AA font (Futura-Medium) and M43 4-bar crest alpha mask from NOVAUI.BIN */
@@ -120,6 +121,7 @@ void gx9_post_calc_gallery_orient(u32 w, u32 full_h, const gx9_wm_cfg_t *wm,
 void gx9_post_calc_gallery(u32 w, u32 full_h, const gx9_wm_cfg_t *wm,
                            int in_place, int two_band_sym,
                            gx9_gallery_geom_t *out);
+int gx9_post_gallery_band1_safe(const gx9_gallery_geom_t *geom, u32 full_h, u32 h0);
 
 /* Render one horizontal band [band_y .. band_y+h) of an uncropped gallery frame */
 int gx9_post_render_gallery_band(const u8 *src_y, const u8 *src_c, u32 src_stride,

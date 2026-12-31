@@ -3599,18 +3599,7 @@ void gx9_lut_before(u8 *sec)
 
 volatile u32 g_grain_armed;
 static u32 g_grain_band_seq;
-
-typedef struct {
-    u32 band_y;
-    u32 full_h;
-    u32 last_w;
-    u32 last_tick;
-    const u8 *full_y;
-    const u8 *full_c;
-    u32 full_stride;
-    int gallery_ok;
-    int in_place;
-} post_stream_t;
+static gx9_post_mgr_t g_post_mgr;
 
 #define MAX_SHOT_DIAG 4u
 extern volatile u16 nr_live[160];
@@ -3644,7 +3633,6 @@ typedef struct {
     shot_exif_rec_t recs[MAX_SHOT_DIAG];
 } shot_diag_t;
 
-static post_stream_t   g_post_trk[2]; /* 0 = full-res JPEG, 1 = playback/review thumbnail */
 static gx9_live_exif_t g_shot_exif;
 static shot_diag_t     g_shot_diag;
 static int capture_ev;
@@ -3671,7 +3659,9 @@ static inline int gx9_post_any_active(void)
 
 u32 gx9_grain_can_skip(void)
 {
-    return (g_grain_armed != 0u && gx9_post_any_active()) ? 1u : 0u;
+    u32 r = gx9_post_mgr_can_skip(&g_post_mgr, sys_ticks(), gx9_post_any_active());
+    g_grain_armed = g_post_mgr.armed;
+    return r;
 }
 
 static inline void gx9_dcache_flush_aligned(void *p, u32 n)
@@ -3682,41 +3672,19 @@ static inline void gx9_dcache_flush_aligned(void *p, u32 n)
     dcache_clean_invalidate((void *)lo, hi - lo);
 }
 
-static u8  *g_grain_stamped_req;
-static u32  g_grain_stamped_tick;
-
-static void gx9_grain_stamp(u8 *req, u32 kind_off, u32 flag_off, u32 var_off)
+static void gx9_grain_stamp(u8 *req, u32 kind_off, u32 flag_off, u32 var_off, u32 alt_val)
 {
-    if (!req || !gx9_post_any_active()) {
-        g_grain_armed = 0u;
-        g_grain_stamped_req = (u8 *)0;
-        return;
-    }
-    if (*(volatile u32 *)(req + kind_off) != 0u) {
-        if (req == g_grain_stamped_req &&
-            *(volatile u32 *)(req + kind_off) == 2u &&
-            (sys_ticks() - g_grain_stamped_tick) < 5000u) {
-            g_grain_armed = 1u;
-            return;
-        }
-        g_grain_armed = 0u;
-        g_grain_stamped_req = (u8 *)0;
-        return;
-    }
-    static capture_guard_t guard;
-    u32 now=sys_ticks();
-    int long_press=(g_ldr.raw_keys & GX9_K_SHUTTER_FULL) && now-shutter_down_tick>=220u;
-    if(gx9_capture_busy(&guard,kind_off==GX9_GRAIN_158_KIND_OFF,now,long_press)){
-        /* The OEM request stays untouched. Keep any earlier in-flight
-         * processing armed until its worker has finished all bands. */
-        return;
-    }
+    u32 now = sys_ticks();
+    u32 cur_kind = req ? *(volatile u32 *)(req + kind_off) : 0u;
+    int long_press = (g_ldr.raw_keys & GX9_K_SHUTTER_FULL) && (now - shutter_down_tick >= 220u);
+    u32 layout = (kind_off == GX9_GRAIN_158_KIND_OFF) ? 1u : 0u;
+    int do_stamp = gx9_post_mgr_on_req(&g_post_mgr, (u32)req, cur_kind, alt_val,
+                                       layout, now, gx9_post_any_active(), long_press);
+    g_grain_armed = g_post_mgr.armed;
+    if (!do_stamp) return;
     *(volatile u32 *)(req + kind_off) = 2u;
     *(volatile u32 *)(req + flag_off) = 1u;
     *(volatile u32 *)(req + var_off)  = 0u;
-    g_grain_stamped_req = req;
-    g_grain_stamped_tick = sys_ticks();
-    g_grain_armed = 1u;
     if (active_grain()) g_ldr.grain_shots++;
 }
 
@@ -3727,7 +3695,7 @@ void gx9_grain_on_req(u8 *req)
     sample_grain_exposure();
     gx9_poll_live_accel(0);
     g_shot_orient = g_live_orient;
-    gx9_grain_stamp(req, GX9_GRAIN_REQ_KIND_OFF, GX9_GRAIN_REQ_FLAG_OFF, GX9_GRAIN_REQ_VAR_OFF);
+    gx9_grain_stamp(req, GX9_GRAIN_REQ_KIND_OFF, GX9_GRAIN_REQ_FLAG_OFF, GX9_GRAIN_REQ_VAR_OFF, 0u);
 }
 
 void gx9_grain_on_req_158(u8 *req)
@@ -3775,8 +3743,8 @@ void gx9_grain_on_req_158(u8 *req)
         r->b1_ms     = 0u;
         g_shot_diag.count++;
     }
-    if (*(volatile u32 *)(req + GX9_GRAIN_158_ALT_OFF) != 0u) { g_grain_armed = 0u; return; }
-    gx9_grain_stamp(req, GX9_GRAIN_158_KIND_OFF, GX9_GRAIN_158_FLAG_OFF, GX9_GRAIN_158_VAR_OFF);
+    u32 alt_val = *(volatile u32 *)(req + GX9_GRAIN_158_ALT_OFF);
+    gx9_grain_stamp(req, GX9_GRAIN_158_KIND_OFF, GX9_GRAIN_158_FLAG_OFF, GX9_GRAIN_158_VAR_OFF, alt_val);
 }
 
 static inline u8 *gx9_cpu_ptr(u32 a)
@@ -3786,39 +3754,81 @@ static inline u8 *gx9_cpu_ptr(u32 a)
     return (u8 *)((a & 0x0fffffffu) - 0x40000000u);
 }
 
-/* Locate full-image request struct on worker stack before rq (matches g9grain.c: full = rq - 0x13c/4).
- * Returns pointer to full[0] (where full[1]==w, full[2]==H) or NULL if not found. */
-static const u32 *gx9_find_full_req(const u32 *rq, u32 w, u32 h)
-{
-    const u32 *scan_lo = rq - 200; /* -0x320 bytes */
-    const u32 *scan_hi = rq - 4;   /* -0x10 bytes */
-    for (const u32 *p = scan_hi; p >= scan_lo; p--) {
-        if (p[1] == w) {
-            u32 cand_h = p[2];
-            if (cand_h >= h && cand_h <= 5000u && (cand_h * 4u >= w * 2u) && (cand_h * 2u <= w * 3u)) {
-                return p;
-            }
-        }
-    }
-    return (const u32 *)0;
-}
-
 static inline int gx9_valid_dram_ptr(const u8 *p)
 {
     u32 a = (u32)p;
     return (a >= 0x06000000u && a < 0x3f000000u) ? 1 : 0;
 }
 
+static int gx9_full_row0_matches(const u8 *ay, const u8 *fy, u32 w)
+{
+    if (!ay || !fy || w < 48u) return 0;
+    u32 offs[3];
+    offs[0] = 0u;
+    offs[1] = (w >> 1) & ~15u;
+    offs[2] = (w - 16u) & ~15u;
+    for (u32 p = 0u; p < 3u; p++) {
+        gx9_dcache_flush_aligned((void *)(fy + offs[p]), 16u);
+        for (u32 k = 0u; k < 16u; k++) {
+            if (ay[offs[p] + k] != fy[offs[p] + k]) return 0;
+        }
+    }
+    return 1;
+}
+
+static void gx9_capture_post_snap(gx9_post_snap_t *s, u32 w, u32 full_h, u32 rq19, u32 t0, u32 src_id)
+{
+    u8 *p = (u8 *)s;
+    for (u32 i = 0u; i < (u32)sizeof(*s); i++) p[i] = 0u;
+
+    s->post_active = (u8)(gx9_post_any_active() ? 1u : 0u);
+    s->is_thumb    = (u8)((rq19 != 0u || (w < 1920u && full_h < 1440u)) ? 1u : 0u);
+    gx9_post_copy_bytes(&s->wm, &g_wm, (u32)sizeof(s->wm));
+    if (s->wm.style == WM_STYLE_HASSY_WHITE) s->wm.pos = g_ui.logo ? WM_POS_BL : WM_POS_BR;
+    gx9_post_copy_bytes(&s->exif, &g_shot_exif, (u32)sizeof(s->exif));
+    if (s->wm.enabled && s->wm.style != WM_OVERLAY &&
+        !s->exif.av_ok && !s->exif.tv_ok && !s->exif.iso_ok) {
+        gx9_sample_live_exif(&s->exif, (const u8 *)0);
+    }
+    s->orient      = (g_shot_orient <= WM_ORIENT_PORTRAIT_CCW) ? g_shot_orient : WM_ORIENT_LANDSCAPE;
+    s->grain_level = active_grain();
+    s->grain_ev    = capture_ev;
+    s->grain_iso   = s->exif.iso;
+    s->grain_dyn   = (u8)(gx9_fx.value[FX_DYNAMIC] ? 1u : 0u);
+    s->vignette    = (i8)g_tex.vignette;
+    s->cool_edge   = (u8)g_tex.cool_edge;
+    s->hdf_level   = (u8)gx9_fx.value[FX_HDF];
+    s->cnr_level   = (u8)gx9_fx.value[FX_CNR];
+    s->seed_base   = t0 ^ src_id ^ (++g_grain_band_seq * 0x9e3779b9u);
+    const char *fname = (g_ldr.lut_enabled && g_cur_rec.strength &&
+                         g_ldr.lut_count > 0u && g_ldr.active_slot < g_ldr.lut_count)
+        ? g_lut_meta[g_ldr.active_slot].name : "";
+    gx9_post_copy_str(s->film_name, fname, (u32)sizeof(s->film_name));
+    gx9_post_copy_str(s->date_str, g_ui.date_str, (u32)sizeof(s->date_str));
+}
+
 int gx9_grain_blend_hook(u32 *rq)
 {
     typedef int (*fw_blend_fn_t)(u32 *rq);
-    if (!rq || !g_grain_armed || !gx9_post_any_active()) {
+    if (!rq) return ((fw_blend_fn_t)(GX9_GRAIN_BLEND_FN | 1u))(rq);
+
+    u32 t0 = sys_ticks();
+    int post_now = gx9_post_any_active();
+    /* Only fall back to OEM fw_blend_fn when blur was NOT skipped (so bufD is initialized!).
+     * If worker_skipped==1, bufD holds uninitialized Pool 16 DRAM -> NEVER pass to fw_blend_fn! */
+    if (!g_post_mgr.worker_skipped && (!g_post_mgr.armed || !post_now)) {
         return ((fw_blend_fn_t)(GX9_GRAIN_BLEND_FN | 1u))(rq);
     }
 
-    u32 fmt = rq[0], w = rq[1], h = rq[2], stride = rq[10];
+    u32 raw_fmt = rq[0], fmt = raw_fmt, w = rq[1], h = rq[2];
+    u32 raw_src_stride = rq[3], raw_dst_stride = rq[10], stride = raw_dst_stride;
     if (fmt == 2u) { stride <<= 1; fmt = 0u; }
     if (w == 0u || h == 0u || w > 6000u || stride < w) {
+        if (g_post_mgr.worker_skipped) {
+            g_post_mgr.worker_skipped = 0u;
+            g_post_mgr.worker_active  = 0u;
+            return 1;
+        }
         return ((fw_blend_fn_t)(GX9_GRAIN_BLEND_FN | 1u))(rq);
     }
 
@@ -3830,109 +3840,109 @@ int gx9_grain_blend_hook(u32 *rq)
     gx9_dcache_flush_aligned(ay, y_bytes);
     gx9_dcache_flush_aligned(ac, c_bytes);
 
-    u32 is_thumb = (rq[19] != 0u) ? 1u : 0u;
-    u32 t0 = sys_ticks();
-    post_stream_t *trk = &g_post_trk[is_thumb];
-    /* v8.5 FIX: 8000ms stale timeout & last_tick stamped AFTER band completes (never reset Band 1 to 0!) */
-    if (trk->last_w != w || (t0 - trk->last_tick) > 8000u || trk->band_y >= trk->full_h || trk->full_h == 0u) {
-        trk->band_y     = 0u;
-        trk->last_w     = w;
-        trk->full_y     = (const u8 *)0;
-        trk->full_c     = (const u8 *)0;
-        trk->full_stride = stride;
-        trk->gallery_ok = 0;
-        trk->in_place   = 1;
+    int exact_stack = 0;
+    const u32 *full = gx9_find_full_req_safe(rq, w, h, raw_src_stride, raw_dst_stride, &exact_stack);
+    u32 full_h = 0u, h0 = 0u, h1 = 0u;
+    u32 src_id = rq[5], dst_id = rq[12];
+    int hint_band = -1;
+    if (full) {
+        full_h = full[2];
+        src_id = full[5];
+        dst_id = full[12];
+        if (exact_stack) {
+            h0 = rq[22];
+            h1 = rq[23];
+            u32 stepb_dst = rq[-167]; /* [sp + 0x4c] written at 0x0403b9a4 = full[12] + band_off[r4] */
+            if (stepb_dst == full[12] && h == h0) hint_band = 0;
+            else if (stepb_dst == full[12] + rq[25] && h == h1) hint_band = 1;
+        }
+    } else {
+        u16 asp = *(const volatile u16 *)GX9_ST_S2_ASPECT;
+        u32 fh = (asp == 0x200u) ? ((w * 2u) / 3u)
+               : (asp == 0x300u) ? ((w * 9u) / 16u)
+               : (asp == 0x400u) ? w
+                                 : ((w * 3u) / 4u);
+        if (h * 2u >= fh - 8u && h * 2u <= fh + 8u) fh = h * 2u;
+        if (fh < h) fh = h;
+        full_h = fh;
+    }
 
-        const u32 *full = gx9_find_full_req(rq, w, h);
-        int match = 0;
-        if (full) {
-            trk->full_h = full[2];
-            u32 fs = full[10];
-            if (full[0] == 2u) fs <<= 1;
-            if (fs < w || fs > 8192u) fs = stride;
-            const u8 *fy = gx9_cpu_ptr(full[5]);
-            const u8 *fc = gx9_cpu_ptr(full[6]);
-            if (gx9_valid_dram_ptr(fy) && gx9_valid_dram_ptr(fc)) {
-                gx9_dcache_flush_aligned((void *)fy, 64u);
-                match = 1;
-                for (u32 k = 0u; k < 16u; k++) {
-                    if (ay[k] != fy[k]) { match = 0; break; }
-                }
-                if (match) {
-                    trk->full_y      = fy;
-                    trk->full_c      = fc;
-                    trk->full_stride = fs;
-                    trk->in_place    = (full[5] == full[12] || full[6] == full[13]) ? 1 : 0;
-                    trk->gallery_ok  = 1;
-                }
+    gx9_post_snap_t cur_snap;
+    gx9_capture_post_snap(&cur_snap, w, full_h, rq[19], t0, src_id);
+
+    u32 cur_y = 0u, band_idx = 0u;
+    int is_new_frame = 0;
+    gx9_post_frame_t *slot = gx9_post_mgr_acquire(&g_post_mgr, src_id, dst_id,
+                                                  fmt, w, h, full_h, h0, h1, hint_band,
+                                                  t0, &cur_snap,
+                                                  &cur_y, &band_idx, &is_new_frame);
+    const gx9_post_snap_t *snap = &slot->snap;
+
+    if (is_new_frame && snap->post_active && snap->wm.enabled &&
+        (snap->wm.style == WM_STYLE_FUJI_WHITE || snap->wm.style == WM_STYLE_HASSY_WHITE ||
+         snap->wm.style == WM_STYLE_DARK_BAR) &&
+        ay != dy && ac != dc) {
+        if (slot->total_bands == 1u) {
+            gx9_post_calc_gallery_orient(w, slot->full_h, &snap->wm, 0, 0, snap->orient, &slot->geom);
+            if (slot->geom.active) slot->gallery_mode = GX9_GAL_SINGLE;
+        } else if (snap->orient != WM_ORIENT_LANDSCAPE) {
+            gx9_post_calc_gallery_orient(w, slot->full_h, &snap->wm, 0, 0, snap->orient, &slot->geom);
+            if (slot->geom.active && gx9_post_gallery_band1_safe(&slot->geom, slot->full_h, slot->h0)) {
+                slot->gallery_mode = GX9_GAL_PORTRAIT_2B;
             }
         } else {
-            u16 asp = *(const volatile u16 *)GX9_ST_S2_ASPECT;
-            u32 fh = (asp == 0x200u) ? ((w * 2u) / 3u)
-                   : (asp == 0x300u) ? ((w * 9u) / 16u)
-                   : (asp == 0x400u) ? w
-                                     : ((w * 3u) / 4u);
-            if (h * 2u >= fh - 8u && h * 2u <= fh + 8u) fh = h * 2u;
-            if (fh < h) fh = h;
-            trk->full_h = fh;
-        }
-    }
-    u32 cur_y = trk->band_y;
-
-    u32 orient = g_shot_orient;
-    if (orient > WM_ORIENT_PORTRAIT_CCW) orient = WM_ORIENT_LANDSCAPE;
-
-    gx9_gallery_geom_t geom;
-    geom.active = 0;
-    int did_gallery = 0;
-    if (g_wm.enabled &&
-        (g_wm.style == WM_STYLE_FUJI_WHITE || g_wm.style == WM_STYLE_HASSY_WHITE || g_wm.style == WM_STYLE_DARK_BAR) &&
-        ay != dy && ac != dc) {
-        if (trk->full_h == h) {
-            /* Single-band image / thumbnail: 0.00% crop, exact 1:1 aspect! */
-            gx9_post_calc_gallery_orient(w, trk->full_h, &g_wm, 0, 0, orient, &geom);
-            if (geom.active) {
-                did_gallery = gx9_post_render_gallery_band(ay, ac, stride, 0u, h,
-                                                           dy, dc, fmt, w, h, stride,
-                                                           0u, trk->full_h, &g_wm, &geom);
-            }
-        } else if (orient != WM_ORIENT_LANDSCAPE && trk->full_h == h * 2u && (cur_y == 0u || cur_y == h)) {
-            /* Adaptive Portrait (竖拍) 20MP 2-band: pad_t == pad_b -> sy(half_h) == half_h EXACTLY!
-             * Zero cross-band reads, 0.00% crop, 0.00% distortion! */
-            gx9_post_calc_gallery_orient(w, trk->full_h, &g_wm, 0, 0, orient, &geom);
-            if (geom.active) {
-                did_gallery = gx9_post_render_gallery_band(ay, ac, stride, cur_y, h,
-                                                           dy, dc, fmt, w, h, stride,
-                                                           cur_y, trk->full_h, &g_wm, &geom);
-            }
-        } else if (trk->gallery_ok && trk->full_y && trk->full_c && trk->full_h == h * 2u && (cur_y == 0u || cur_y == h)) {
-            /* Landscape 20MP 2-band Primary Path (TRUE 0.00% crop, 0.00% seam, exact 1:1 aspect!):
-             *   - Band 0 (cur_y=0): full_y/full_c in DRAM is 100% untouched even if in_place=1 -> read full frame!
-             *   - Band 1 (cur_y=h): since bar_h >= pad_t, every needed sy >= h -> read Band 1's untouched ay/ac! */
-            gx9_post_calc_gallery_orient(w, trk->full_h, &g_wm, 0, 0, WM_ORIENT_LANDSCAPE, &geom);
-            if (geom.active) {
-                if (cur_y == 0u) {
-                    u32 full_ch = (fmt == 0u) ? trk->full_h : ((trk->full_h + 1u) >> 1);
-                    gx9_dcache_flush_aligned((void *)trk->full_y, trk->full_h * trk->full_stride);
-                    gx9_dcache_flush_aligned((void *)trk->full_c, full_ch * trk->full_stride);
-                    did_gallery = gx9_post_render_gallery_band(trk->full_y, trk->full_c, trk->full_stride,
-                                                               0u, trk->full_h,
-                                                               dy, dc, fmt, w, h, stride,
-                                                               0u, trk->full_h, &g_wm, &geom);
-                } else {
-                    did_gallery = gx9_post_render_gallery_band(ay, ac, stride, cur_y, h,
-                                                               dy, dc, fmt, w, h, stride,
-                                                               cur_y, trk->full_h, &g_wm, &geom);
+            int full_ok = 0;
+            if (full && cur_y == 0u) {
+                u32 fs = full[3]; /* src_y_stride (NOT full[10]!) */
+                if (raw_fmt == 2u) fs <<= 1;
+                if (fs < w || fs > 8192u) fs = stride;
+                const u8 *fy = gx9_cpu_ptr(full[5]);
+                const u8 *fc = gx9_cpu_ptr(full[6]);
+                if (gx9_valid_dram_ptr(fy) && gx9_valid_dram_ptr(fc) &&
+                    gx9_full_row0_matches(ay, fy, w)) {
+                    gx9_gallery_geom_t g_full;
+                    gx9_post_calc_gallery_orient(w, slot->full_h, &snap->wm, 0, 0, WM_ORIENT_LANDSCAPE, &g_full);
+                    if (g_full.active && gx9_post_gallery_band1_safe(&g_full, slot->full_h, slot->h0)) {
+                        slot->full_y       = fy;
+                        slot->full_c       = fc;
+                        slot->full_stride  = fs;
+                        gx9_post_copy_bytes(&slot->geom, &g_full, (u32)sizeof(slot->geom));
+                        slot->gallery_mode = GX9_GAL_LANDSCAPE_FULL;
+                        full_ok = 1;
+                    }
                 }
             }
-        } else if (trk->full_h == h * 2u && (cur_y == 0u || cur_y == h)) {
-            /* 2-band uniform 1:1 zero-stretch gallery framing (anchored at half_h: 0.000% stretch, 0 seam!) */
-            gx9_post_calc_gallery_orient(w, trk->full_h, &g_wm, 0, 1, WM_ORIENT_LANDSCAPE, &geom);
-            if (geom.active) {
-                did_gallery = gx9_post_render_gallery_band(ay, ac, stride, cur_y, h,
-                                                           dy, dc, fmt, w, h, stride,
-                                                           cur_y, trk->full_h, &g_wm, &geom);
+            if (!full_ok) {
+                gx9_gallery_geom_t g_2b;
+                gx9_post_calc_gallery_orient(w, slot->full_h, &snap->wm, 0, 1, WM_ORIENT_LANDSCAPE, &g_2b);
+                if (g_2b.active && gx9_post_gallery_band1_safe(&g_2b, slot->full_h, slot->h0)) {
+                    gx9_post_copy_bytes(&slot->geom, &g_2b, (u32)sizeof(slot->geom));
+                    slot->gallery_mode = GX9_GAL_LANDSCAPE_2B;
+                }
             }
+        }
+    }
+
+    int did_gallery = 0;
+    if (snap->post_active && slot->gallery_mode != GX9_GAL_NONE && slot->geom.active &&
+        ay != dy && ac != dc) {
+        if (slot->gallery_mode == GX9_GAL_SINGLE) {
+            did_gallery = gx9_post_render_gallery_band(ay, ac, stride, 0u, h,
+                                                       dy, dc, fmt, w, h, stride,
+                                                       0u, slot->full_h, &snap->wm, &slot->geom);
+        } else if (slot->gallery_mode == GX9_GAL_LANDSCAPE_FULL && cur_y == 0u &&
+                   slot->full_y && slot->full_c) {
+            u32 full_ch = (fmt == 0u) ? slot->full_h : ((slot->full_h + 1u) >> 1);
+            gx9_dcache_flush_aligned((void *)slot->full_y, slot->full_h * slot->full_stride);
+            gx9_dcache_flush_aligned((void *)slot->full_c, full_ch * slot->full_stride);
+            did_gallery = gx9_post_render_gallery_band(slot->full_y, slot->full_c, slot->full_stride,
+                                                       0u, slot->full_h,
+                                                       dy, dc, fmt, w, h, stride,
+                                                       0u, slot->full_h, &snap->wm, &slot->geom);
+        } else {
+            did_gallery = gx9_post_render_gallery_band(ay, ac, stride, cur_y, h,
+                                                       dy, dc, fmt, w, h, stride,
+                                                       cur_y, slot->full_h, &snap->wm, &slot->geom);
         }
     }
 
@@ -3941,76 +3951,82 @@ int gx9_grain_blend_hook(u32 *rq)
         if (ay != dy) fw_memcpy(dy, ay, y_bytes);
     }
 
-    if(!is_thumb && gx9_fx.value[FX_CNR] && dc) gx9_chroma_nr(dc,w,ch,stride);
-    if(!is_thumb && gx9_fx.value[FX_HDF]){
-        u32 start=0, end=h, left=0, width=w;
-        if(did_gallery && geom.active){
-            start=cur_y<geom.pad_t?geom.pad_t-cur_y:0;
-            u32 bottom=geom.pad_t+geom.inner_h;
-            if(cur_y>=bottom) end=0;
-            else if(end>bottom-cur_y) end=bottom-cur_y;
-            left=geom.pad_x;
-            width=geom.inner_w;
-        }
-        if(start<end && left+width<=w)
-            gx9_hdf(dy+start*stride+left,width,end-start,stride,gx9_fx.value[FX_HDF],cur_y!=0 && (!did_gallery || cur_y>geom.pad_t));
-    }
-    /* 1. Organic G9 Film Grain (full-res JPEG only; confined to inner photo if gallery frame active!) */
-    u32 lvl = active_grain();
-    if (!is_thumb && lvl >= 1u && lvl < GX9_GRAIN_COUNT) {
-        if(cur_y==0) gx9_grain_exposure(capture_ev,g_shot_exif.iso,gx9_fx.value[FX_DYNAMIC]);
-        u32 cls = (w >= 4000u) ? 4u : ((w >= 2500u) ? 3u : 2u);
-        u32 seed = t0 ^ ((u32)ay) ^ (++g_grain_band_seq * 0x9e3779b9u);
-        if (did_gallery && geom.active) {
-            u32 y0 = (cur_y < geom.pad_t) ? geom.pad_t : cur_y;
-            u32 y1 = (cur_y + h > geom.pad_t + geom.inner_h) ? (geom.pad_t + geom.inner_h) : (cur_y + h);
-            if (y0 < y1) {
-                u8 *sub = dy + (y0 - cur_y) * stride + geom.pad_x;
-                gx9_grain_apply_band(sub, sub, geom.inner_w, y1 - y0, stride, lvl, cls, seed);
+    if (snap->post_active) {
+        if (!snap->is_thumb && snap->cnr_level && dc) gx9_chroma_nr(dc, w, ch, stride);
+        if (!snap->is_thumb && snap->hdf_level) {
+            u32 start = 0u, end = h, left = 0u, width = w;
+            if (did_gallery && slot->geom.active) {
+                start = (cur_y < slot->geom.pad_t) ? (slot->geom.pad_t - cur_y) : 0u;
+                u32 bottom = slot->geom.pad_t + slot->geom.inner_h;
+                if (cur_y >= bottom) end = 0u;
+                else if (end > bottom - cur_y) end = bottom - cur_y;
+                left  = slot->geom.pad_x;
+                width = slot->geom.inner_w;
             }
-        } else {
-            gx9_grain_apply_band(dy, dy, w, h, stride, lvl, cls, seed);
-        }
-    }
-
-    /* 2. Rich Optical Radial Vignette + Cool Gray-Cyan Edge (confined to inner photo if gallery frame active; works even w/o LUT!) */
-    if (g_tex.vignette != 0 || g_tex.cool_edge != 0u) {
-        if (did_gallery && geom.active) {
-            u32 y0 = (cur_y < geom.pad_t) ? geom.pad_t : cur_y;
-            u32 y1 = (cur_y + h > geom.pad_t + geom.inner_h) ? (geom.pad_t + geom.inner_h) : (cur_y + h);
-            if (y0 < y1) {
-                u8 *sub_y = dy + (y0 - cur_y) * stride + geom.pad_x;
-                u8 *sub_c = dc ? (dc + ((fmt == 0u) ? (y0 - cur_y) : ((y0 - cur_y) >> 1)) * stride + (geom.pad_x & ~1u)) : (u8 *)0;
-                gx9_post_apply_vignette_ex_yuv(sub_y, sub_c, fmt, geom.inner_w, y1 - y0, stride,
-                                               y0 - geom.pad_t, geom.inner_h,
-                                               g_tex.vignette, (int)g_tex.cool_edge);
+            if (start < end && left + width <= w) {
+                int cont = (cur_y > 0u && (slot->band_mask & 1u) != 0u &&
+                            (!did_gallery || cur_y > slot->geom.pad_t)) ? 1 : 0;
+                /* Restore this frame's isolated HDF seam edge before running gx9_hdf */
+                g_hdf_edge_gw = cont ? slot->hdf_edge_gw : 0u;
+                if (cont) {
+                    for (u32 k = 0u; k < 32u; k++) g_hdf_edge[k] = slot->hdf_edge[k];
+                }
+                gx9_hdf(dy + start * stride + left, width, end - start, stride, snap->hdf_level, cont);
+                slot->hdf_edge_gw = g_hdf_edge_gw;
+                for (u32 k = 0u; k < 32u; k++) slot->hdf_edge[k] = g_hdf_edge[k];
             }
-        } else {
-            gx9_post_apply_vignette_ex_yuv(dy, dc, fmt, w, h, stride, cur_y, trk->full_h,
-                                           g_tex.vignette, (int)g_tex.cool_edge);
+        }
+        /* 1. Organic G9 Film Grain (full-res JPEG only; confined to inner photo if gallery frame active!) */
+        u32 lvl = snap->grain_level;
+        if (!snap->is_thumb && lvl >= 1u && lvl < GX9_GRAIN_COUNT) {
+            /* Always sync grain_exposure on EVERY band from frozen frame snapshot so Band 0 & 1 match! */
+            gx9_grain_exposure(snap->grain_ev, snap->grain_iso, snap->grain_dyn);
+            u32 cls  = (w >= 4000u) ? 4u : ((w >= 2500u) ? 3u : 2u);
+            u32 seed = snap->seed_base ^ (cur_y * 0x9e3779b9u);
+            if (did_gallery && slot->geom.active) {
+                u32 y0 = (cur_y < slot->geom.pad_t) ? slot->geom.pad_t : cur_y;
+                u32 y1 = (cur_y + h > slot->geom.pad_t + slot->geom.inner_h) ? (slot->geom.pad_t + slot->geom.inner_h) : (cur_y + h);
+                if (y0 < y1) {
+                    u8 *sub = dy + (y0 - cur_y) * stride + slot->geom.pad_x;
+                    gx9_grain_apply_band(sub, sub, slot->geom.inner_w, y1 - y0, stride, lvl, cls, seed);
+                }
+            } else {
+                gx9_grain_apply_band(dy, dy, w, h, stride, lvl, cls, seed);
+            }
+        }
+
+        /* 2. Rich Optical Radial Vignette + Cool Gray-Cyan Edge */
+        if (snap->vignette != 0 || snap->cool_edge != 0u) {
+            if (did_gallery && slot->geom.active) {
+                u32 y0 = (cur_y < slot->geom.pad_t) ? slot->geom.pad_t : cur_y;
+                u32 y1 = (cur_y + h > slot->geom.pad_t + slot->geom.inner_h) ? (slot->geom.pad_t + slot->geom.inner_h) : (cur_y + h);
+                if (y0 < y1) {
+                    u8 *sub_y = dy + (y0 - cur_y) * stride + slot->geom.pad_x;
+                    u8 *sub_c = dc ? (dc + ((fmt == 0u) ? (y0 - cur_y) : ((y0 - cur_y) >> 1)) * stride + (slot->geom.pad_x & ~1u)) : (u8 *)0;
+                    gx9_post_apply_vignette_ex_yuv(sub_y, sub_c, fmt, slot->geom.inner_w, y1 - y0, stride,
+                                                   y0 - slot->geom.pad_t, slot->geom.inner_h,
+                                                   (int)snap->vignette, (int)snap->cool_edge);
+                }
+            } else {
+                gx9_post_apply_vignette_ex_yuv(dy, dc, fmt, w, h, stride, cur_y, slot->full_h,
+                                               (int)snap->vignette, (int)snap->cool_edge);
+            }
+        }
+
+        /* 3. Real-Time Camera Direct-Out Watermark */
+        if (snap->wm.enabled) {
+            gx9_post_apply_watermark_orient(dy, dc, fmt, w, h, stride, cur_y, slot->full_h,
+                                            &snap->wm, did_gallery ? &slot->geom : (const gx9_gallery_geom_t *)0,
+                                            snap->film_name, snap->date_str, &snap->exif, snap->orient);
+            if (!snap->is_thumb && cur_y == 0u) g_ldr.wm_shots++;
         }
     }
 
-    /* 3. Real-Time Camera Direct-Out Watermark (M43 Crest + Hasselblad Font + Adaptive Portrait!) */
-    if (g_wm.enabled) {
-        const char *fname = (g_ldr.lut_enabled && g_cur_rec.strength && g_ldr.lut_count > 0u && g_ldr.active_slot < g_ldr.lut_count)
-            ? g_lut_meta[g_ldr.active_slot].name : "";
-        gx9_live_exif_t shot_ex = g_shot_exif;
-        if (g_wm.style!=WM_OVERLAY && !shot_ex.av_ok && !shot_ex.tv_ok && !shot_ex.iso_ok) {
-            gx9_sample_live_exif(&shot_ex, (const u8 *)0);
-        }
-        gx9_wm_cfg_t shot_wm=g_wm;
-        if(shot_wm.style==WM_STYLE_HASSY_WHITE)shot_wm.pos=g_ui.logo?WM_POS_BL:WM_POS_BR;
-        gx9_post_apply_watermark_orient(dy, dc, fmt, w, h, stride, cur_y, trk->full_h,
-                                        &shot_wm, did_gallery ? &geom : (const gx9_gallery_geom_t *)0,
-                                        fname, g_ui.date_str, &shot_ex, orient);
-        if (!is_thumb && cur_y == 0u) g_ldr.wm_shots++;
-    }
-
-    trk->band_y = cur_y + h;
     u32 t1 = sys_ticks();
-    trk->last_tick = t1; /* Stamp AFTER band finishes so slow Band 0 NEVER times out Band 1! */
-    if (!is_thumb && g_shot_diag.count > 0u) {
+    gx9_post_mgr_finish_band(&g_post_mgr, slot, band_idx, cur_y, h, t1);
+    g_grain_armed = g_post_mgr.armed;
+
+    if (!snap->is_thumb && g_shot_diag.count > 0u) {
         shot_exif_rec_t *r = &g_shot_diag.recs[g_shot_diag.count - 1u];
         if (r->band_cnt == 0u)      r->b0_ms = t1 - t0;
         else if (r->band_cnt == 1u) r->b1_ms = t1 - t0;
@@ -5073,6 +5089,8 @@ static int gx9_ldr_step(void)
         int was_open = (g_ldr.open != 0u);
         gx9_reset_key_filter_state();
         gx9_bat_filter_reset();
+        gx9_post_mgr_reset(&g_post_mgr);
+        g_grain_armed = 0u;
         g_hud_native_modal = g_hud_qmenu_req = 0u;
         g_ui_draw_lock = 0u;
         g_ui_animating = 0u;
@@ -6167,6 +6185,8 @@ static int gx9_ldr_step(void)
                         g_prefs.custom_hud_on = 0u;
                         gx9_vis_reapply_all();
                         g_ldr.disabled_session = 1u;
+                        gx9_post_mgr_reset(&g_post_mgr);
+                        g_grain_armed = 0u;
                         gx9_level_background(0);
                         gx9_sync_isp_state();
                         gx9_clear_fullscreen_both();
@@ -7014,6 +7034,8 @@ static void gx9_sd_boot_task(u32 exinf)
         int was_open = (g_ldr.open != 0u);
         gx9_reset_key_filter_state();
         gx9_bat_filter_reset();
+        gx9_post_mgr_reset(&g_post_mgr);
+        g_grain_armed = 0u;
         g_hud_native_modal = g_hud_qmenu_req = 0u;
         g_ui_draw_lock = 0u;
         g_ui_animating = 0u;
@@ -7137,6 +7159,8 @@ int gx9_sd_entry(void *arg)
         g_boot.stage = GB_REENTRY;
         gx9_reset_key_filter_state();
         gx9_bat_filter_reset();
+        gx9_post_mgr_reset(&g_post_mgr);
+        g_grain_armed = 0u;
         g_hud_native_modal = g_hud_qmenu_req = 0u;
         g_ldr.open = 0u;
         g_ui.peek  = 0u;
