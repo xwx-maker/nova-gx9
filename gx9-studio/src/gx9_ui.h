@@ -30,11 +30,13 @@
 #define PEEK_H         432u
 #define PEEK_VISIBLE     7u
 
-/* Hardware OSD Alpha=0x00 transparent Live View window inside UI_PAGE_ADJUST (bottom-left 1/4) */
+/* Hardware OSD Alpha=0x00 transparent Live View window inside UI_PAGE_ADJUST (upper left) */
 #define ADJ_LV_X        18u
-#define ADJ_LV_Y       250u
+#define ADJ_LV_Y        54u
 #define ADJ_LV_W       406u
-#define ADJ_LV_H       184u
+#define ADJ_LV_H       206u
+#define ADJ_PLOT_Y     (ADJ_LV_Y + ADJ_LV_H + 10u)
+#define ADJ_PLOT_H     (434u - ADJ_PLOT_Y)
 
 #define NOVAUI_MAGIC     0x4955564eu /* "NVUI" */
 #define NOVAUI_VER       4u
@@ -141,6 +143,7 @@ enum {
     UI_HIT_PEEK_ITEM    = 16u, /* param = 0..PEEK_VISIBLE-1 item tap in vertical peek list */
     UI_HIT_PEEK_CAT     = 17u, /* cycle category in peek list */
     UI_HIT_PEEK_FT      = 18u, /* open Fine-Tune from peek */
+    UI_HIT_SCROLL       = 19u, /* param = first visible row */
 };
 
 typedef struct {
@@ -300,6 +303,8 @@ const char *gx9_ui_film_desc_cn(const char *cat_name, const char *film_name, int
 const char *gx9_ui_film_desc(const char *cat_name, const char *film_name, int is_custom_cube, int is_en);
 
 /* Full-screen touch hit test (coordinates in 864x480 LCD pixel space) */
+/* A negative top follows focus. A scrollbar tap moves the viewport only. */
+void gx9_ui_sync_list(gx9_ui_state_t *st, int top);
 int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out);
 
 void gx9_ui_render_rect(const gx9_ui_state_t *st, u32 rx, u32 ry, u32 rw, u32 rh, int y_slide_px, u32 *out_buf);

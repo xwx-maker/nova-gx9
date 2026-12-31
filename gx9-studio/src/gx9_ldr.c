@@ -1672,6 +1672,8 @@ static void gx9_ui_refresh_state(void)
     if (g_ui.lmgr_count > 0u && g_ui.lmgr_row >= g_ui.lmgr_count) g_ui.lmgr_row = g_ui.lmgr_count - 1u;
     if (g_ui.lmgr_count == 0u) { g_ui.lmgr_row = 0u; g_ui.lmgr_scroll = 0u; }
 
+    gx9_ui_sync_list(&g_ui, -1);
+
     /* Populate bilingual category tabs + counts: ALWAYS show ★ Favorites first & My LUTs last! */
     int is_en = (g_prefs.lang == UI_LANG_EN) ? 1 : 0;
     u32 tc = 0u;
@@ -2686,11 +2688,11 @@ static void gx9_paint_dirty_target(u32 dirty_mode, u32 target_fb)
             gx9_paint_rect_target_locked(target_fb, 314u, 208u, 532u, 80u, 0);
             gx9_record_sentinels_locked(target_fb);
         } else if (dirty_mode == DIRTY_ADJ_EDIT && g_disp_cur.is_1to1) {
-            gx9_paint_rect_target_locked(target_fb, 16u, 52u, 410u, 188u, 0);
+            gx9_paint_rect_target_locked(target_fb, 16u, ADJ_PLOT_Y, 410u, ADJ_PLOT_H, 0);
             gx9_paint_rect_target_locked(target_fb, 434u, 52u, 418u, 386u, 0);
             gx9_record_sentinels_locked(target_fb);
         } else if (dirty_mode == DIRTY_FT_EDIT && g_disp_cur.is_1to1) {
-            gx9_paint_rect_target_locked(target_fb, 16u, 52u, 834u, 386u, 0);
+            gx9_paint_rect_target_locked(target_fb, 16u, 52u, 842u, 386u, 0);
             gx9_record_sentinels_locked(target_fb);
         } else {
             gx9_paint_rect_target_locked(target_fb, 0u, 0u, UI_SCR_W, UI_SCR_H, 0);
@@ -4384,13 +4386,6 @@ static void texture_reset(void)
     for (u32 i = 0u; i < sizeof(g_tex); i++) ((u8 *)&g_tex)[i] = 0u;
     tex_apply_to_active();
 }
-static void ft_sync_scroll(void)
-{
-    if (g_ui.ft_row < 9u) {
-        if (g_ui.ft_row < g_ui.ft_scroll) g_ui.ft_scroll = g_ui.ft_row;
-        if (g_ui.ft_row >= g_ui.ft_scroll + 7u) g_ui.ft_scroll = g_ui.ft_row - 6u;
-    }
-}
 static void texture_step(u32 row,int change)
 {
     if(row==0) g_cur_rec.strength=clamp_i(g_cur_rec.strength+change*5,0,100);
@@ -4681,6 +4676,13 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
     gx9_ui_hit_t hit;
     if (!gx9_ui_hit_test(&g_ui, tx, ty, &hit)) return 0;
 
+    if (hit.kind == UI_HIT_SCROLL) {
+        if (st == 3 && g_ui.page != UI_PAGE_CAL) return 0;
+        gx9_ui_sync_list(&g_ui, (int)hit.param);
+        *dirty_out = DIRTY_FULL;
+        return 1;
+    }
+
     /* Continuous drag only updates sliders */
     if (st == 3 && hit.kind != UI_HIT_SLIDER && !(g_ui.page == UI_PAGE_CAL && hit.kind == UI_HIT_ROW && hit.param >= 100u)) return 0;
 
@@ -4733,10 +4735,6 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
         if(hit.kind==UI_HIT_BACK) {
             if (c->zoom) c->zoom = 0u;
             else g_ui.page = UI_PAGE_INTERFACE;
-        } else if(hit.kind==UI_HIT_ROW && hit.param>=100u && hit.param<=109u){
-            c->scroll=(u8)(hit.param-100u);
-            if(c->row<c->scroll)c->row=c->scroll;
-            else if(c->row>=c->scroll+6u)c->row=c->scroll+5u;
         }else if(hit.kind==UI_HIT_ROW && hit.param==200u){
             photo_toggle(c,0);
         }else if(hit.kind==UI_HIT_ROW && hit.param==201u){
@@ -4746,8 +4744,6 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
             else c->patch=(u8)hit.param;
         }else if(hit.kind==UI_HIT_SLIDER && hit.param<CAL_ITEM_COUNT){
             c->row=(u8)hit.param;c->original=0;
-            if(c->row<c->scroll)c->scroll=c->row;
-            else if(c->row>=c->scroll+6u)c->scroll=c->row-5u;
             c->v[c->row]=(signed char)((hit.val_pct*(2*CAL_LIM)+50)/100-CAL_LIM);
             lcd_control(c,0);
         }else return 0;
@@ -4901,7 +4897,6 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
         int pct = hit.val_pct;
         if (g_ui.page == UI_PAGE_FINETUNE) {
             g_ui.ft_row = hit.param;
-            ft_sync_scroll();
             if(!hit.param) g_cur_rec.strength=((pct+2)/5)*5;
             else if(hit.param<=3) gx9_fx.value[hit.param-1]=hit.param==2?(pct*18+50)/100-9:(pct*9+50)/100;
             else if(hit.param==7) g_cur_rec.vignette=(i8)clamp_i((pct*18+50)/100-9,-9,9);
@@ -4957,16 +4952,8 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
 
     if (hit.kind == UI_HIT_ROW) {
         if(g_ui.page==UI_PAGE_FINETUNE){
-            if(hit.param>=100u && hit.param<=102u){
-                g_ui.ft_scroll=hit.param-100u;
-                if(g_ui.ft_row<9u){
-                    if(g_ui.ft_row<g_ui.ft_scroll) g_ui.ft_row=g_ui.ft_scroll;
-                    else if(g_ui.ft_row>=g_ui.ft_scroll+7u) g_ui.ft_row=g_ui.ft_scroll+6u;
-                }
-                *dirty_out=DIRTY_FULL;return 1;
-            }
             if((hit.param>=4 && hit.param<=6)||hit.param==8){
-                g_ui.ft_row=hit.param;ft_sync_scroll();texture_step(hit.param,1);*dirty_out=DIRTY_FULL;return 1;
+                g_ui.ft_row=hit.param;texture_step(hit.param,1);*dirty_out=DIRTY_FULL;return 1;
             }
         }
         if (g_ui.page == UI_PAGE_ADJUST) {
@@ -5013,8 +5000,6 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
         }
         if (g_ui.page == UI_PAGE_WATERMARK) {
             g_ui.wm_row = hit.param;
-            if (g_ui.wm_row < g_ui.wm_scroll) g_ui.wm_scroll = g_ui.wm_row;
-            if (g_ui.wm_row >= g_ui.wm_scroll + 7u) g_ui.wm_scroll = g_ui.wm_row - 6u;
             if(g_wm.style>=WM_NEW_YEAR && hit.param>=2 && hit.param!=4){}
             else if (hit.param == 0u) g_wm.enabled ^= 1u;
             else {
@@ -5816,7 +5801,7 @@ static int gx9_ldr_step(void)
                     g_ui.page = UI_PAGE_HOME; dirty = DIRTY_FULL;
                 }
             } else {
-                if(ud){ g_ui.ft_row=((int)g_ui.ft_row+ud+11)%11; ft_sync_scroll(); }
+                if (ud) g_ui.ft_row = ((int)g_ui.ft_row + ud + 11) % 11;
                 else if(btn_afae || (btn_set && g_ui.ft_row==10)){
                     texture_reset();gx9_mark_recipe_edited();set_toast_bi("已重置质感","Texture reset");
                 }else if(btn_set && g_ui.ft_row==9){
@@ -5839,8 +5824,6 @@ static int gx9_ldr_step(void)
                 if (ud != 0) {
                     int nr = ((int)g_ui.adj_row + ud) % 8; if (nr < 0) nr += 8;
                     g_ui.adj_row = (u32)nr;
-                    if (g_ui.adj_row < g_ui.adj_scroll) g_ui.adj_scroll = g_ui.adj_row;
-                    if (g_ui.adj_row >= g_ui.adj_scroll + 7u) g_ui.adj_scroll = g_ui.adj_row - 6u;
                     dirty = DIRTY_ADJ_EDIT;
                 }
                 if (adj != 0) {
@@ -6041,8 +6024,6 @@ static int gx9_ldr_step(void)
                 if (ud != 0) {
                     int nr = ((int)g_ui.wm_row + ud) % 8; if (nr < 0) nr += 8;
                     g_ui.wm_row = (u32)nr;
-                    if (g_ui.wm_row < g_ui.wm_scroll) g_ui.wm_scroll = g_ui.wm_row;
-                    if (g_ui.wm_row >= g_ui.wm_scroll + 7u) g_ui.wm_scroll = g_ui.wm_row - 6u;
                     dirty = DIRTY_FULL;
                 }
                 if (adj != 0 || btn_set) {
@@ -6100,8 +6081,6 @@ static int gx9_ldr_step(void)
             else if(btn_afae)cal_reset(c);
             else if(ud){
                 c->row=(u8)cal_limit((int)c->row+ud,0,CAL_ITEM_COUNT-1);
-                if(c->row<c->scroll)c->scroll=c->row;
-                else if(c->row>=c->scroll+6u)c->scroll=c->row-5u;
             }
             else if(adj){
                 c->original=0;
@@ -6134,8 +6113,6 @@ static int gx9_ldr_step(void)
                     int nr = ((int)g_ui.lmgr_row + step_r) % (int)g_ldr.cube_count;
                     if (nr < 0) nr += (int)g_ldr.cube_count;
                     g_ui.lmgr_row = (u32)nr;
-                    if (g_ui.lmgr_row < g_ui.lmgr_scroll) g_ui.lmgr_scroll = g_ui.lmgr_row;
-                    if (g_ui.lmgr_row >= g_ui.lmgr_scroll + 7u) g_ui.lmgr_scroll = g_ui.lmgr_row - 6u;
                     dirty = DIRTY_FULL;
                 }
                 if (btn_set || fdial) {

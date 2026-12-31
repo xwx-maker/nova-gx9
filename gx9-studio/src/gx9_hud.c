@@ -1025,6 +1025,13 @@ void gx9_hud_render_band(const gx9_hud_state_t *st, u32 ry, u32 rh, u32 *out_buf
         int rx = 840;
         /* 1) Apple-Style Circular Battery Ring (y=12..44, Green >20%, Red <=20%, centered %) */
         hud_draw_apple_battery(&cv, rx, 28, (int)st->bat_pct);
+        /* Landscape instant print: open image area and a heavier lower margin. */
+        if (st->wm_enabled && cv.ry < 39) {
+            hud_fill_rect(&cv, 780, 17, 30, 2, c_white);
+            hud_fill_rect(&cv, 780, 19, 2, 15, c_white);
+            hud_fill_rect(&cv, 808, 19, 2, 15, c_white);
+            hud_fill_rect(&cv, 780, 34, 30, 5, c_white);
+        }
 
         int ev_top = 72, ev_pitch = 8, tick_x = rx + 5;
         hud_draw_text(&cv, fwm, "+", tick_x, ev_top - 16, 124, 0, c_dim, 1, 0);

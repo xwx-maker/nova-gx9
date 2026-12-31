@@ -1104,109 +1104,94 @@ static void draw_toggle(cv_t *cv, int x, int y, int on, u32 accent, int big)
     fill_circle(cv, kx, y + rad, rad - 3, on ? RGBA(16, 18, 22, 255) : RGBA(205, 212, 224, 255));
 }
 
-static void draw_slider_bar(cv_t *cv, int x, int y, int w, int val, int vmin, int vmax,
-                            int centered, u32 fill_col, int focused, int big)
+enum {
+    LIST_X = 352, LIST_W = 494, LIST_ROWS = 5, LIST_H = 68, LIST_STEP = 78,
+    FT_H = 59, FT_STEP = 65, FT_BUTTON_W = (LIST_W-12)/2,
+    FT_BUTTON_Y = 54+(LIST_ROWS-1)*FT_STEP+FT_H+4
+};
+
+static u32 list_top(u32 row, u32 anchor, u32 count)
 {
-    int th = big ? 10 : 8;
-    int r  = th / 2;
-    fill_rrect(cv, x, y, w, th, r, RGBA(38, 43, 54, 255));
-    int span = vmax - vmin;
-    if (span <= 0) span = 1;
-    int pos = ((val - vmin) * w) / span;
+    if (count <= LIST_ROWS) return 0;
+    if (row < count) {
+        if (anchor > row) anchor = row;
+        if (row >= anchor + LIST_ROWS) anchor = row - LIST_ROWS + 1;
+    }
+    return anchor > count - LIST_ROWS ? count - LIST_ROWS : anchor;
+}
+
+static void sync_rows(u32 *row, u32 *anchor, u32 count, int top)
+{
+    if (top >= 0 && count > LIST_ROWS) {
+        *anchor = (u32)top > count-LIST_ROWS ? count-LIST_ROWS : (u32)top;
+        if (*row < count) { /* Texture Save and Reset stay pinned. */
+            if (*row < *anchor) *row = *anchor;
+            if (*row >= *anchor+LIST_ROWS) *row = *anchor+LIST_ROWS-1;
+        }
+    }
+    *anchor = list_top(*row, *anchor, count);
+}
+
+void gx9_ui_sync_list(gx9_ui_state_t *st, int top)
+{
+    switch (st->page) {
+    case UI_PAGE_FINETUNE: sync_rows(&st->ft_row, &st->ft_scroll, 9, top); break;
+    case UI_PAGE_ADJUST: sync_rows(&st->adj_row, &st->adj_scroll, 8, top); break;
+    case UI_PAGE_INTERFACE: sync_rows(&st->iface_row, &st->iface_scroll, 6, top); break;
+    case UI_PAGE_WATERMARK: sync_rows(&st->wm_row, &st->wm_scroll, 8, top); break;
+    case UI_PAGE_LUT_MGR: sync_rows(&st->lmgr_row, &st->lmgr_scroll, st->lmgr_count, top); break;
+    case UI_PAGE_CAL: {
+        u32 row = st->cal.row, anchor = st->cal.scroll;
+        sync_rows(&row, &anchor, CAL_ITEM_COUNT, top);
+        st->cal.row = (u8)row;
+        st->cal.scroll = (u8)anchor;
+        break;
+    }
+    }
+}
+
+static void draw_card(cv_t *cv, int x, int y, int w, int h, int focus)
+{
+    fill_rrect(cv, x, y, w, h, 10, focus ? C_CARD_HI : C_CARD);
+    stroke_rrect(cv, x, y, w, h, 10, focus ? 2 : 1, focus ? cv->accent : C_BORDER);
+}
+
+static void draw_number(cv_t *cv, int x, int y, int w, int h, int focus,
+                        int value, int reset, int lo, int hi, const char *text)
+{
+    draw_text_right(cv, 2, x+w, y+(h-font_lh(2))/2, text,
+                    focus ? cv->accent : value == reset ? C_TXT_SUB : C_TXT);
+    if (!focus) return;
+    int pos = (value-lo)*w/(hi-lo);
     if (pos < 0) pos = 0;
     if (pos > w) pos = w;
-    if (centered) {
-        int mid = w / 2;
-        if (pos >= mid) fill_rrect(cv, x + mid, y, pos - mid, th, r, fill_col);
-        else            fill_rrect(cv, x + pos, y, mid - pos, th, r, fill_col);
-        fill_rect(cv, x + mid - 1, y - 3, 2, th + 6, RGBA(110, 118, 136, 255));
-    } else {
-        if (pos > 0) fill_rrect(cv, x, y, pos, th, r, fill_col);
-    }
-    int kr = focused ? (big ? 11 : 10) : (big ? 9 : 8);
-    fill_circle(cv, x + pos, y + th / 2, kr, focused ? C_TXT : fill_col);
-    if (focused) fill_circle(cv, x + pos, y + th / 2, big ? 5 : 4, fill_col);
+    int origin = lo < 0 ? w/2 : 0;
+    int line = y+h-10;
+    fill_rect(cv, x, line, w, 2, RGBA(76,82,96,255));
+    if (pos > origin) fill_rect(cv, x+origin, line, pos-origin, 2, cv->accent);
+    if (pos < origin) fill_rect(cv, x+pos, line, origin-pos, 2, cv->accent);
+    if (lo < 0) fill_rect(cv, x+origin-1, line-3, 2, 8, C_TXT_SUB);
 }
 
 static void draw_header(cv_t *cv, const gx9_ui_state_t *st, const char *page_title, int is_home)
 {
-    int sc = ui_scale_val(st);
-    int big = (sc >= 1) ? 1 : 0;
-    u32 f_sm = big ? 1u : 0u;
-    u32 f_md = (sc >= 2) ? 3u : (big ? 2u : 1u);
-
-    fill_rect(cv, 0, 0, (int)UI_SCR_W, 46, RGBA(15, 17, 22, 255));
-    fill_rect(cv, 0, 46, (int)UI_SCR_W, 1, C_BORDER);
-
-    if (is_home) {
-        fill_circle(cv, 26, 23, big ? 6 : 5, cv->accent);
-        draw_text(cv, f_md, 40, (46 - font_lh(f_md)) / 2, "NOVA GX9", C_TXT);
-    } else {
-        int bw = big ? 96 : 80;
-        fill_rrect(cv, 14, 7, bw, 32, 16, RGBA(30, 34, 44, 255));
-        stroke_rrect(cv, 14, 7, bw, 32, 16, 1, C_BORDER_HI);
-        draw_text_center(cv, f_sm, 14 + bw / 2, 7 + (32 - font_lh(f_sm)) / 2, bw - 8, L(st, "◀ 返回", "◀ Back"), C_TXT_SUB);
-        int tx = 14 + bw + 14;
-        draw_text(cv, f_md, tx, (46 - font_lh(f_md)) / 2, page_title, C_TXT);
-        if(st->page==UI_PAGE_CAL || st->page==UI_PAGE_RENAME){
-            if(st->toast_ticks && st->toast_msg[0])draw_text_right(cv,0,840,12,st->toast_msg,C_TXT);
-            return;
-        }
-        if (st->film_name && *st->film_name) {
-            int pw = measure_text(f_md, page_title);
-            draw_text_clip(cv, f_sm, tx + pw + 16, (46 - font_lh(f_sm)) / 2, 220, st->film_name, C_TXT_DIM);
-        }
+    int scale = ui_scale_val(st);
+    u32 title = scale >= 2 ? 3u : 2u, small = scale >= 1 ? 1u : 0u;
+    fill_rect(cv, 0, 0, UI_SCR_W, 46, RGBA(15,17,22,255));
+    fill_rect(cv, 0, 46, UI_SCR_W, 1, C_BORDER);
+    if (!is_home) {
+        stroke_rrect(cv, 14, 7, 32, 32, 16, 2, C_TXT_SUB);
+        draw_line(cv, 33, 16, 26, 23, 2, C_TXT);
+        draw_line(cv, 26, 23, 33, 30, 2, C_TXT);
     }
-
-    int rx = (int)UI_SCR_W - 14;
-
-    /* Touchable LUT ON/OFF Pill */
-    const char *lut_lbl = st->lut_enabled ? L(st, "LUT 开", "LUT ON") : L(st, "LUT 关", "LUT OFF");
-    int lw = big ? 96 : 82;
-    rx -= lw;
-    fill_rrect(cv, rx, 7, lw, 32, 16, st->lut_enabled ? cv->accent : RGBA(42, 46, 56, 255));
-    draw_text_center(cv, f_sm, rx + lw / 2, 7 + (32 - font_lh(f_sm)) / 2, lw, lut_lbl,
-                     st->lut_enabled ? RGBA(14, 16, 20, 255) : C_TXT_SUB);
-    rx -= 10;
-
-    if (st->clock_str[0]) {
-        int cw = measure_text(f_sm, st->clock_str) + 4;
-        rx -= cw;
-        draw_text(cv, f_sm, rx, (46 - font_lh(f_sm)) / 2, st->clock_str, C_TXT_SUB);
-        rx -= 12;
-    }
-
-    if (st->wm.enabled) {
-        int ww = big ? 66 : 54;
-        rx -= ww;
-        fill_rrect(cv, rx, 9, ww, 28, 14, RGBA(34, 38, 48, 255));
-        stroke_rrect(cv, rx, 9, ww, 28, 14, 1, cv->accent);
-        draw_text_center(cv, f_sm, rx + ww / 2, 9 + (28 - font_lh(f_sm)) / 2, ww, L(st, "水印", "WM"), cv->accent);
-        rx -= 10;
-    }
-
-    if (st->assist_mode != ASSIST_OFF) {
-        const char *am = ui_is_en(st) ? g_assist_names_en[st->assist_mode % ASSIST_COUNT]
-                                      : g_assist_names_cn[st->assist_mode % ASSIST_COUNT];
-        int aw = measure_text(0u, am) + 18;
-        rx -= aw;
-        fill_rrect(cv, rx, 10, aw, 26, 13, RGBA(168, 62, 58, 255));
-        draw_text_center(cv, 0u, rx + aw / 2, 10 + (26 - font_lh(0u)) / 2, aw, am, C_TXT);
-        rx -= 10;
-    }
-
-    if (st->toast_ticks > 0u && st->toast_msg[0]) {
-        int tw = measure_text(0u, st->toast_msg) + 20;
-        rx -= tw;
-        fill_rrect(cv, rx, 10, tw, 26, 13, RGBA(28, 68, 46, 255));
-        stroke_rrect(cv, rx, 10, tw, 26, 13, 1, C_GREEN);
-        draw_text_center(cv, 0u, rx + tw / 2, 10 + (26 - font_lh(0u)) / 2, tw, st->toast_msg, C_GREEN);
-    } else if (st->cfg_saved_flash > 0u) {
-        const char *sv = L(st, "✓ 已保存", "✓ Saved");
-        int tw = measure_text(0u, sv) + 18;
-        rx -= tw;
-        fill_rrect(cv, rx, 10, tw, 26, 13, RGBA(24, 54, 38, 255));
-        draw_text_center(cv, 0u, rx + tw / 2, 10 + (26 - font_lh(0u)) / 2, tw, sv, C_GREEN);
+    draw_text_center(cv, title, UI_SCR_W/2, (46-font_lh(title))/2, 476,
+                     is_home ? "NOVA GX9" : page_title, C_TXT);
+    draw_text_right(cv, small, 848, (46-font_lh(small))/2, st->clock_str, C_TXT_SUB);
+    if (st->cfg_saved_flash && (!st->toast_ticks ||
+        (!ci_contains(st->toast_msg,"失败") && !ci_contains(st->toast_msg,"fail")))) {
+        stroke_rrect(cv, 746, 9, 28, 28, 14, 2, C_GREEN);
+        draw_line(cv, 753, 23, 758, 28, 2, C_GREEN);
+        draw_line(cv, 758, 28, 767, 18, 2, C_GREEN);
     }
 }
 
@@ -1231,6 +1216,12 @@ static void draw_nav_bar_ex(cv_t *cv, const gx9_ui_state_t *st,
                             const char *k4, const char *d4,
                             const char *k5, const char *d5)
 {
+    /* Preserve transient errors and action feedback, even with navigation hidden. */
+    if (st->toast_ticks && st->toast_msg[0] && !ci_contains(st->toast_msg,"已保存") &&
+        !ci_contains(st->toast_msg,"Saved")) {
+        draw_text_center(cv, 0, UI_SCR_W/2, 442+(38-font_lh(0))/2, UI_SCR_W-40, st->toast_msg, C_TXT);
+        return;
+    }
     if (st->prefs.nav_mode == UI_NAV_HIDE) return;
     int sc = ui_scale_val(st);
     int big = (sc >= 1) ? 1 : 0;
@@ -1828,56 +1819,53 @@ static void render_page_finetune(cv_t *cv, const gx9_ui_state_t *st)
     int sc = ui_scale_val(st);
     int big = (sc >= 1) ? 1 : 0;
     const u32 f_md=2u,f_val=2u;
-    draw_tone_curve(cv, 18, 54, 404, 182, st, 0, big);
-    draw_vectorscope(cv, 18, 244, 404, 188, st, cv->accent, 0, big, -1);
+    draw_tone_curve(cv, 18, 54, 318, 182, st, 0, big);
+    draw_vectorscope(cv, 18, 244, 318, 188, st, cv->accent, 0, big, -1);
 
     static const char *const cn[9]={"应用浓度","高光滚降","色彩密度","HDF 高光柔化","胶片颗粒","胶片自动白平衡","仅色度降噪","暗角 JPG","冷边 JPG"};
     static const char *const en[9]={"Strength","Highlight roll-off","Color density","HDF diffusion","Film grain","Auto film WB","Chroma NR only","Vignette JPG","Cool edge JPG"};
-    int rx=438,rw=402,ry0=54,rh=43,gap=3;
-    u32 vis=7u, scroll=(st->ft_scroll>2u)?2u:st->ft_scroll;
+    int rx=LIST_X,rw=LIST_W,ry0=54,rh=FT_H,gap=FT_STEP-FT_H;
+    u32 vis=LIST_ROWS, scroll=list_top(st->ft_row, st->ft_scroll, 9);
     for(u32 vi=0;vi<vis;vi++){
         u32 row=scroll+vi;
         if(row>=9u) break;
         int y=ry0+(int)vi*(rh+gap),focus=(st->ft_row==row);
         int is_slider=(row<4u || row==7u);
-        fill_rrect(cv,rx,y,rw,rh,10,focus?C_CARD_HI:C_CARD);
-        stroke_rrect(cv,rx,y,rw,rh,10,focus?2:1,focus?cv->accent:C_BORDER);
-        draw_text(cv,f_md,rx+14,y+(is_slider?-2:(rh-font_lh(f_md))/2),L(st,cn[row],en[row]),C_TXT);
+        draw_card(cv,rx,y,rw,rh,focus);
+        draw_text(cv,f_md,rx+14,y+(rh-font_lh(f_md))/2,L(st,cn[row],en[row]),C_TXT);
         if(is_slider){
-            int v=0, s_min=0, s_max=9, s_bi=0;
+            int v=0, s_min=0, s_max=9;
             if(row==0u){ v=st->rec.strength; s_max=100; }
-            else if(row<=3u){ v=gx9_fx.value[row-1u]; if(row==2u){ s_min=-9; s_bi=1; } }
-            else if(row==7u){ v=st->rec.vignette; s_min=-9; s_bi=1; }
-            char buf[24]; char *end=append_int(buf,v,s_bi,buf+12);
+            else if(row<=3u){ v=gx9_fx.value[row-1u]; if(row==2u){ s_min=-9; } }
+            else if(row==7u){ v=st->rec.vignette; s_min=-9; }
+            char buf[24]; char *end=append_int(buf,v,s_min<0,buf+12);
             if(row==0u) *end++='%';
-            if(row==7u && v) end=append_str(end,v<0?L(st," 暗边"," Dark"):L(st," 白边"," Lift"),buf+22);
             *end=0;
-            draw_text_right(cv,f_val,rx+rw-14,y-2,buf,focus?cv->accent:C_TXT_SUB);
-            draw_slider_bar(cv,rx+14,y+32,rw-28,v,s_min,s_max,s_bi,cv->accent,focus,0);
+            draw_number(cv,rx+14,y,rw-28,rh,focus,v,row==0 ? 100 : 0,s_min,s_max,buf);
         }else if(row==4u){
             draw_text_right(cv,f_val,rx+rw-14,y+(rh-font_lh(f_val))/2,grain_label(st),cv->accent);
-        }else draw_toggle(cv,rx+rw-68,y+8,row==5u?!st->rec.film_wb_off:row==8u?!!st->cool_edge:gx9_fx.value[FX_CNR],cv->accent,big);
+        }else draw_toggle(cv,rx+rw-68,y+(rh-(big?28:26))/2,row==5u?!st->rec.film_wb_off:row==8u?!!st->cool_edge:gx9_fx.value[FX_CNR],cv->accent,big);
     }
 
     int sb_x=rx+rw+6, sb_y=ry0, sb_h=(int)vis*(rh+gap)-gap;
     fill_rrect(cv,sb_x,sb_y,4,sb_h,2,RGBA(34,38,48,255));
     int thumb_h=(sb_h*(int)vis)/9;
-    int thumb_y=sb_y+((sb_h-thumb_h)*(int)scroll)/2;
+    int thumb_y=sb_y+((sb_h-thumb_h)*(int)scroll)/4;
     fill_rrect(cv,sb_x,thumb_y,4,thumb_h,2,cv->accent);
 
-    int half_w = (rw - 12) / 2;
+    int half_w = FT_BUTTON_W;
     int foc_save = (st->ft_row == 9u), foc_rst = (st->ft_row == 10u);
-    int by = ry0 + 7 * (rh + gap) + 1, bh = 46;
-    fill_rrect(cv, rx, by, half_w, bh, 12, foc_save ? cv->accent : RGBA(28, 38, 32, 255));
-    stroke_rrect(cv, rx, by, half_w, bh, 12, foc_save ? 2 : 1, foc_save ? C_TXT : C_GREEN);
+    int by = FT_BUTTON_Y, bh = 46;
+    fill_rrect(cv, rx, by, half_w, bh, 12, foc_save ? C_CARD_HI : RGBA(28, 38, 32, 255));
+    stroke_rrect(cv, rx, by, half_w, bh, 12, foc_save ? 2 : 1, foc_save ? cv->accent : C_GREEN);
     draw_text_center(cv, f_md, rx + half_w / 2, by + (bh - font_lh(f_md)) / 2, half_w, L(st, "保存", "Save"),
-                     foc_save ? RGBA(14, 16, 20, 255) : C_GREEN);
+                     foc_save ? cv->accent : C_GREEN);
 
     int rx2 = rx + half_w + 12;
-    fill_rrect(cv, rx2, by, half_w, bh, 12, foc_rst ? RGBA(168, 66, 62, 255) : RGBA(36, 28, 30, 255));
-    stroke_rrect(cv, rx2, by, half_w, bh, 12, foc_rst ? 2 : 1, foc_rst ? C_TXT : C_RED);
+    fill_rrect(cv, rx2, by, half_w, bh, 12, foc_rst ? C_CARD_HI : RGBA(36, 28, 30, 255));
+    stroke_rrect(cv, rx2, by, half_w, bh, 12, foc_rst ? 2 : 1, foc_rst ? cv->accent : C_RED);
     draw_text_center(cv, f_md, rx2 + half_w / 2, by + (bh - font_lh(f_md)) / 2, half_w, L(st, "重置", "Reset"),
-                     foc_rst ? C_TXT : C_RED);
+                     foc_rst ? cv->accent : C_RED);
 
     draw_nav_bar(cv, st,
                  "↑↓",    L(st, "选择", "Select"),
@@ -2034,17 +2022,13 @@ static void render_page_adjust(cv_t *cv, const gx9_ui_state_t *st)
     u32 f_md = 2u;
     u32 f_sm = (usc >= 2) ? 2u : (big ? 1u : 0u);
 
-    draw_tone_curve(cv,  18, 54, 198, 186, st, 1, big);
-    draw_vectorscope(cv, 224, 54, 200, 186, st, cv->accent, 1, big, -1);
+    draw_tone_curve(cv, 18, ADJ_PLOT_Y, 198, ADJ_PLOT_H, st, 1, big);
+    draw_vectorscope(cv, 224, ADJ_PLOT_Y, 200, ADJ_PLOT_H, st, cv->accent, 1, big, -1);
 
-    /* Bottom-Left 1/4: Transparent preview (Vignette & Cool Edge moved to Texture page). */
+    /* Reveal the native plane without resampling or allocating a preview. */
     int lx = (int)ADJ_LV_X, ly = (int)ADJ_LV_Y, lw = (int)ADJ_LV_W, lh = (int)ADJ_LV_H;
     punch_transparent_rrect(cv, lx + 2, ly + 2, lw - 4, lh - 4, 10);
     stroke_rrect(cv, lx, ly, lw, lh, 12, 2, cv->accent);
-
-    fill_rrect(cv, lx + 10, ly + 10, 106, 26, 13, RGBA(12, 14, 18, 195));
-    fill_circle(cv, lx + 23, ly + 23, 4, C_RED);
-    draw_text(cv, 0u, lx + 34, ly + 10 + (26 - font_lh(0u)) / 2, L(st, "实时取景", "Live View"), C_TXT);
 
     static const char * const adj_cn[8] = {
         "调色盘", "对比度", "阴影", "高光",
@@ -2054,26 +2038,23 @@ static void render_page_adjust(cv_t *cv, const gx9_ui_state_t *st)
         "Palette", "Contrast", "Shadows", "Highlights",
         "Blacks", "Whites", "Saturation", "Tone Curve"
     };
-    int rx = 438, rw = 402, ry0 = 54, row_h = 51, gap = 4;
-    u32 vis = 7u, sc = (st->adj_scroll > 1u) ? 1u : st->adj_scroll;
+    int rx = 438, rw = 402, ry0 = 54, row_h = LIST_H, gap = LIST_STEP-LIST_H;
+    u32 vis = LIST_ROWS, sc = list_top(st->adj_row, st->adj_scroll, 8);
 
     for (u32 vi = 0u; vi < vis; vi++) {
         u32 idx = sc + vi;
         if (idx >= 8u) break;
         int y = ry0 + (int)vi * (row_h + gap);
         int foc = (st->adj_row == idx);
-        fill_rrect(cv, rx, y, rw, row_h, 10, foc ? C_CARD_HI : C_CARD);
-        stroke_rrect(cv, rx, y, rw, row_h, 10, foc ? 2 : 1, foc ? cv->accent : C_BORDER);
+        draw_card(cv, rx, y, rw, row_h, foc);
 
-        int ty_top = y + (big ? 2 : 5);
-        int sy_bar = y + (big ? 36 : 34);
         u32 f_row = f_md;
-        draw_text(cv, f_row, rx + 14, (!idx || idx >= 7u) ? (y + (row_h - font_lh(f_row)) / 2) : ty_top,
+        draw_text(cv, f_row, rx + 14, y + (row_h - font_lh(f_row)) / 2,
                   L(st, adj_cn[idx], adj_en[idx]), C_TXT);
 
         char vbuf[24]; vbuf[0] = '\0';
         if (idx == 0u) {
-            draw_text_right(cv,f_sm,rx+rw-14,y+(row_h-font_lh(f_sm))/2,"▶",cv->accent);
+            draw_text_right(cv,f_sm,rx+rw-14,y+(row_h-font_lh(f_sm))/2,"▶",foc ? cv->accent : C_TXT_SUB);
         } else if (idx <= 6u) {
             int v = 0;
             if      (idx == 1u) v = st->rec.contrast;
@@ -2083,8 +2064,7 @@ static void render_page_adjust(cv_t *cv, const gx9_ui_state_t *st)
             else if (idx == 5u) v = st->rec.whites;
             else                v = st->rec.saturation;
             *append_int(vbuf, v, 1, vbuf + 10) = '\0';
-            draw_text_right(cv, f_row, rx + rw - 14, ty_top, vbuf, foc ? cv->accent : C_TXT_SUB);
-            draw_slider_bar(cv, rx + 14, sy_bar, rw - 28, v, -9, 9, 1, cv->accent, foc, big);
+            draw_number(cv,rx+14,y,rw-28,row_h,foc,v,0,-9,9,vbuf);
         } else {
             draw_text_right(cv, f_sm, rx + rw - 14, y + (row_h - font_lh(f_sm)) / 2,
                             ui_is_en(st) ? g_tone_en[st->rec.tone_preset % GX9_TONE_PRESET_COUNT]
@@ -2096,7 +2076,7 @@ static void render_page_adjust(cv_t *cv, const gx9_ui_state_t *st)
     int sb_x = rx + rw + 6, sb_y = ry0, sb_h = (int)vis * (row_h + gap) - gap;
     fill_rrect(cv, sb_x, sb_y, 4, sb_h, 2, RGBA(34, 38, 48, 255));
     int thumb_h = (sb_h * (int)vis) / 8;
-    int thumb_y = sb_y + (sb_h - thumb_h) * (int)sc;
+    int thumb_y = sb_y + (sb_h - thumb_h) * (int)sc / (8-LIST_ROWS);
     fill_rrect(cv, sb_x, thumb_y, 4, thumb_h, 2, cv->accent);
 
     draw_nav_bar(cv, st,
@@ -2159,14 +2139,12 @@ static void render_page_hsl(cv_t *cv, const gx9_ui_state_t *st)
     static const char * const hsl_en[3] = { "Hue",  "Saturation", "Luminance" };
     int vals[3] = { st->rec.hsl_h[band], st->rec.hsl_s[band], st->rec.hsl_l[band] };
     for (u32 k = 0u; k < 3u; k++) {
-        int y = 176 + (int)k * 86;
+        int y = 176 + (int)k * LIST_STEP;
         int foc = (st->hsl_row == k + 1u);
-        fill_rrect(cv, rx, y, rw, 76, 12, foc ? C_CARD_HI : C_CARD);
-        stroke_rrect(cv, rx, y, rw, 76, 12, foc ? 2 : 1, foc ? bcol : C_BORDER);
-        draw_text(cv, f_md, rx + 18, y + 10, L(st, hsl_cn[k], hsl_en[k]), C_TXT);
-        char vb[12]; append_int(vb, vals[k], 1, vb + 10)[0] = '\0';
-        draw_text_right(cv, f_md, rx + rw - 18, y + 10, vb, foc ? bcol : C_TXT_SUB);
-        draw_slider_bar(cv, rx + 18, y + 48, rw - 36, vals[k], -9, 9, 1, bcol, foc, big);
+        draw_card(cv, rx, y, rw, LIST_H, foc);
+        draw_text(cv, 2, rx + 18, y + (LIST_H-font_lh(2))/2, L(st, hsl_cn[k], hsl_en[k]), C_TXT);
+        char vb[12]; *append_int(vb, vals[k], 1, vb + 10) = 0;
+        draw_number(cv,rx+18,y,rw-36,LIST_H,foc,vals[k],0,-9,9,vb);
     }
 
     draw_nav_bar(cv, st,
@@ -2233,8 +2211,8 @@ static void render_page_interface(cv_t *cv, const gx9_ui_state_t *st)
                          "Hold MENU: NOVA Home\nSystem ▶ Shortcuts"),
                    C_TXT_SUB);
 
-    /* Right Settings List (6 spacious 58px rows; Screen Color Cal moved here from System!) */
-    int rx = 352, rw = 494, ry0 = 54, rh = 58, gap = 6;
+    /* Five visible settings, including the last row on focus. */
+    int rx = LIST_X, rw = LIST_W, ry0 = 54, rh = LIST_H, gap = LIST_STEP-LIST_H;
     static const char * const if_cn[6] = {
         "语言", "操作导航",
         "HUD LUT 图标", "极简取景 HUD", "屏显校色", "进入动画"
@@ -2243,11 +2221,14 @@ static void render_page_interface(cv_t *cv, const gx9_ui_state_t *st)
         "Language", "Nav Bar",
         "HUD LUT Badge", "Minimal HUD", "LCD match", "Animation"
     };
-    for (u32 row = 0u; row < 6u; row++) {
-        int y = ry0 + (int)row * (rh + gap);
+    u32 top = list_top(st->iface_row, st->iface_scroll, 6);
+    fill_rrect(cv, 852, 54, 4, 380, 2, C_BORDER);
+    fill_rrect(cv, 852, 54+64*top, 4, 316, 2, cv->accent);
+    for (u32 vi = 0; vi < LIST_ROWS; vi++) {
+        u32 row = top + vi;
+        int y = ry0 + (int)vi * (rh + gap);
         int foc = (st->iface_row == row);
-        fill_rrect(cv, rx, y, rw, rh, 12, foc ? C_CARD_HI : C_CARD);
-        stroke_rrect(cv, rx, y, rw, rh, 12, foc ? 2 : 1, foc ? cv->accent : C_BORDER);
+        draw_card(cv, rx, y, rw, rh, foc);
         int ty_c = y + (rh - font_lh(f_md)) / 2;
         draw_text(cv, f_md, rx + 20, ty_c, L(st, if_cn[row], if_en[row]), C_TXT);
 
@@ -2260,16 +2241,16 @@ static void render_page_interface(cv_t *cv, const gx9_ui_state_t *st)
                                          : g_nav_names_cn[st->prefs.nav_mode % UI_NAV_COUNT],
                             foc ? cv->accent : C_TXT_SUB);
         } else if (row == 2u) {
-            draw_toggle(cv, rx + rw - (big ? 70 : 66), y + (rh - (big ? 28 : 26)) / 2,
+            draw_toggle(cv, rx + rw - (big ? 74 : 70), y + (rh - (big ? 28 : 26)) / 2,
                         st->prefs.lv_badge_on ? 1 : 0, cv->accent, big);
         } else if (row == 3u) {
-            draw_toggle(cv, rx + rw - (big ? 70 : 66), y + (rh - (big ? 28 : 26)) / 2,
+            draw_toggle(cv, rx + rw - (big ? 74 : 70), y + (rh - (big ? 28 : 26)) / 2,
                         st->prefs.custom_hud_on ? 1 : 0, cv->accent, big);
         } else if (row == 4u) {
             draw_text_right(cv, f_sm, rx + rw - 18, y + (rh - font_lh(f_sm)) / 2,
                             "24 / sRGB  ▶", foc ? cv->accent : C_TXT_SUB);
         } else {
-            draw_toggle(cv,rx+rw-70,y+(rh-28)/2,st->prefs.anim_on,cv->accent,big);
+            draw_toggle(cv,rx+rw-(big?74:70),y+(rh-(big?28:26))/2,st->prefs.anim_on,cv->accent,big);
         }
     }
 
@@ -2366,10 +2347,9 @@ static void render_page_assist(cv_t *cv, const gx9_ui_state_t *st)
                     (st->hud_grid != HUD_GRID_OFF) ? cv->accent : C_TXT_SUB);
 
     for (u32 row = 0u; row < 5u; row++) {
-        int y = 54 + (int)row * 78;
+        int y = 54 + (int)row * LIST_STEP;
         int focus = (st->assist_row == row);
-        fill_rrect(cv, 352, y, 494, 68, 12, focus ? C_CARD_HI : C_CARD);
-        stroke_rrect(cv, 352, y, 494, 68, 12, focus ? 2 : 1, focus ? cv->accent : C_BORDER);
+        draw_card(cv, LIST_X, y, LIST_W, LIST_H, focus);
         const char *title = (row < 3u) ? (ui_is_en(st) ? g_assist_names_en[row + 1u] : g_assist_names_cn[row + 1u]) :
                             (row == 3u) ? L(st, "HUD 水平仪", "HUD Level") :
                                           L(st, "构图线", "Grid Lines");
@@ -2383,7 +2363,7 @@ static void render_page_assist(cv_t *cv, const gx9_ui_state_t *st)
                                                    : g_grid_cn[st->hud_grid % HUD_GRID_COUNT], gb + 24);
             gp = append_str(gp, "  ▶", gb + 30);
             *gp = '\0';
-            draw_text_right(cv, f_sm, 828, y + (58 - font_lh(f_sm)) / 2, gb,
+            draw_text_right(cv, f_sm, 828, y + (LIST_H - font_lh(f_sm)) / 2, gb,
                             (st->hud_grid != HUD_GRID_OFF || focus) ? cv->accent : C_TXT_SUB);
         }
     }
@@ -2423,11 +2403,10 @@ static void render_page_grid(cv_t *cv, const gx9_ui_state_t *st)
     draw_text(cv, 0u, lx + 30, ly + 320, L(st, "实装于取景 HUD 叠层", "Displayed on Live View HUD"), C_TXT_DIM);
 
     for (u32 row = 0u; row < HUD_GRID_COUNT; row++) {
-        int y = 54 + (int)row * 78;
+        int y = 54 + (int)row * LIST_STEP;
         int focus = (st->grid_row == row);
         int on = (st->hud_grid == row);
-        fill_rrect(cv, 352, y, 494, 68, 12, focus ? C_CARD_HI : C_CARD);
-        stroke_rrect(cv, 352, y, 494, 68, 12, focus ? 2 : 1, focus ? cv->accent : C_BORDER);
+        draw_card(cv, LIST_X, y, LIST_W, LIST_H, focus);
         draw_text(cv, f_md, 372, y + (68 - font_lh(f_md)) / 2,
                   ui_is_en(st) ? g_grid_en[row] : g_grid_cn[row], C_TXT);
         draw_toggle(cv, 846 - (big ? 74 : 70), y + (68 - (big ? 28 : 26)) / 2, on, cv->accent, big);
@@ -2477,27 +2456,14 @@ static void render_page_personal(cv_t *cv, const gx9_ui_state_t *st)
                              : L(st, "已关闭", "Off"),
               st->wm.enabled ? cv->accent : C_TXT_DIM);
 
-    /* Right Settings List (3 spacious 88px cards) */
-    int rx = 352, rw = 494, ry0 = 54, rh = 86, gap = 12;
+    int rx = LIST_X, rw = LIST_W, ry0 = 54, rh = LIST_H, gap = LIST_STEP-LIST_H;
     static const char * const per_cn[3] = { "主题颜色", "直出水印", "水印编辑" };
     static const char * const per_en[3] = { "Theme Color", "Watermark", "WM Editor" };
-    static const char * const per_sub_cn[3] = {
-        "切换界面主题强调色",
-        "拍摄 JPEG 自动加画框与参数",
-        "自定义水印样式、位置与 EXIF"
-    };
-    static const char * const per_sub_en[3] = {
-        "Switch global UI accent color",
-        "Auto frame & stamp on still JPEGs",
-        "Customize frame style, position & EXIF"
-    };
     for (u32 row = 0u; row < 3u; row++) {
         int y = ry0 + (int)row * (rh + gap);
         int foc = (st->personal_row == row);
-        fill_rrect(cv, rx, y, rw, rh, 14, foc ? C_CARD_HI : C_CARD);
-        stroke_rrect(cv, rx, y, rw, rh, 14, foc ? 2 : 1, foc ? cv->accent : C_BORDER);
-        draw_text(cv, f_md, rx + 22, y + 14, L(st, per_cn[row], per_en[row]), C_TXT);
-        draw_text_clip(cv, 0u, rx + 22, y + 50, rw - 160, L(st, per_sub_cn[row], per_sub_en[row]), C_TXT_DIM);
+        draw_card(cv, rx, y, rw, rh, foc);
+        draw_text(cv, f_md, rx + 20, y + (rh-font_lh(f_md))/2, L(st, per_cn[row], per_en[row]), C_TXT);
 
         if (row == 0u) {
             int tw = measure_text(f_md, tn);
@@ -2670,7 +2636,7 @@ static void render_page_watermark(cv_t *cv, const gx9_ui_state_t *st)
                      : L(st, "自适应横竖拍 · 仅写 JPEG，RAW 无损", "Auto Portrait · JPEG Only · RAW Untouched"), C_TXT_DIM);
 
     /* Right 8-Row Scrollable Watermark Editor (7 visible + accent scrollbar!) */
-    int rx = 424, rw = 414, ry0 = 54, rh = 51, gap = 4;
+    int rx = 424, rw = 414, ry0 = 54, rh = LIST_H, gap = LIST_STEP-LIST_H;
     static const char * const wm_cn[8] = {
         "直出水印", "水印样式", "水印位置", "显示内容",
         "水印字号", "光圈参数", "快门参数", "ISO 参数"
@@ -2679,14 +2645,13 @@ static void render_page_watermark(cv_t *cv, const gx9_ui_state_t *st)
         "Watermark", "Style", "Position", "Content",
         "Text Size", "Aperture", "Shutter", "ISO"
     };
-    u32 vis = 7u, sc = (st->wm_scroll > 1u) ? 1u : st->wm_scroll;
+    u32 vis = LIST_ROWS, sc = list_top(st->wm_row, st->wm_scroll, 8);
     for (u32 vi = 0u; vi < vis; vi++) {
         u32 row = sc + vi;
         if (row >= 8u) break;
         int y = ry0 + (int)vi * (rh + gap);
         int foc = (st->wm_row == row);
-        fill_rrect(cv, rx, y, rw, rh, 10, foc ? C_CARD_HI : C_CARD);
-        stroke_rrect(cv, rx, y, rw, rh, 10, foc ? 2 : 1, foc ? cv->accent : C_BORDER);
+        draw_card(cv, rx, y, rw, rh, foc);
         int ty_c = y + (rh - font_lh(f_md)) / 2;
         draw_text(cv, f_md, rx + 16, ty_c, (row==2&&st->wm.style==WM_STYLE_HASSY_WHITE)?L(st,"水印图标","Logo"):L(st, wm_cn[row], wm_en[row]), C_TXT);
 
@@ -2695,7 +2660,7 @@ static void render_page_watermark(cv_t *cv, const gx9_ui_state_t *st)
             continue;
         }
         if (row == 0u) {
-            draw_toggle(cv, rx + rw - (big ? 70 : 66), y + (rh - (big ? 28 : 26)) / 2,
+            draw_toggle(cv, rx + rw - (big ? 74 : 70), y + (rh - (big ? 28 : 26)) / 2,
                         st->wm.enabled ? 1 : 0, cv->accent, big);
         } else if (row == 1u) {
             draw_text_right(cv, f_md, rx + rw - 16, ty_c,
@@ -2768,8 +2733,8 @@ static void render_page_watermark(cv_t *cv, const gx9_ui_state_t *st)
 
     int sb_x = rx + rw + 6, sb_y = ry0, sb_h = (int)vis * (rh + gap) - gap;
     fill_rrect(cv, sb_x, sb_y, 4, sb_h, 2, RGBA(34, 38, 48, 255));
-    int thumb_h = (sb_h * 7) / 8;
-    int thumb_y = sb_y + (sc ? (sb_h - thumb_h) : 0);
+    int thumb_h = (sb_h * LIST_ROWS) / 8;
+    int thumb_y = sb_y + (sb_h - thumb_h) * (int)sc / (8-LIST_ROWS);
     fill_rrect(cv, sb_x, thumb_y, 4, thumb_h, 2, cv->accent);
 
     draw_nav_bar(cv, st,
@@ -2838,24 +2803,6 @@ static void render_page_rename(cv_t *cv, const gx9_ui_state_t *st)
                  "SET",  L(st, "确认", "Type"),
                  "AE锁", L(st, "重置", "Clear"),
                  "DEL",  L(st, "取消", "Cancel"));
-}
-
-static u32 cal_item_color(int idx, int val, u32 def_col)
-{
-    if (idx == 3) {
-        if (val < 0) return RGBA(96, 168, 255, 255);
-        if (val > 0) return RGBA(246, 212, 86, 255);
-        return def_col;
-    }
-    if (idx == 4) {
-        if (val < 0) return RGBA(236, 108, 198, 255);
-        if (val > 0) return RGBA(98, 214, 134, 255);
-        return def_col;
-    }
-    if (idx >= 6 && idx <= 8)  return RGBA(244, 104, 100, 255);
-    if (idx >= 9 && idx <= 11) return RGBA(108, 220, 140, 255);
-    if (idx >= 12)             return RGBA(112, 180, 255, 255);
-    return def_col;
 }
 
 static void cal_draw_photo(cv_t *cv, const gx9_cal_t *s, const gx9_cal_photo_t *ph, int bx, int by, int bw, int bh)
@@ -3010,22 +2957,17 @@ static void cal_page(cv_t *cv,const gx9_ui_state_t *st)
                             : L(st,"拍摄后按 DISP 载入 · 长按全屏","Shoot then DISP · Hold Full"),
                   C_TXT_SUB);
     }
-    int vis=6, sc=cal_limit(s->scroll,0,CAL_ITEM_COUNT-vis);
-    int rx=456, rw=382, ry0=54, rh=56, gap=6;
+    int vis=LIST_ROWS, sc=list_top(s->row,s->scroll,CAL_ITEM_COUNT);
+    int rx=456, rw=382, ry0=54, rh=LIST_H, gap=LIST_STEP-LIST_H;
     for(int vi=0;vi<vis;vi++){
         int idx=sc+vi;
         if(idx>=CAL_ITEM_COUNT)break;
         int y=ry0+vi*(rh+gap), focus=s->row==idx;
         int val=s->v[idx];
-        u32 bar_col=cal_item_color(idx,val,cv->accent);
-        u32 num_col=cal_item_color(idx,val,focus?cv->accent:C_TXT_SUB);
-        u32 tit_col=(idx>=6)?bar_col:C_TXT;
-        fill_rrect(cv,rx,y,rw,rh,10,focus?C_CARD_HI:C_CARD);
-        if(focus)stroke_rrect(cv,rx,y,rw,rh,10,2,bar_col);
-        draw_text(cv,2,rx+14,y+1,L(st,cn[idx],en[idx]),tit_col);
+        draw_card(cv,rx,y,rw,rh,focus);
+        draw_text(cv,2,rx+14,y+(rh-font_lh(2))/2,L(st,cn[idx],en[idx]),C_TXT);
         *append_int(buf,val,1,buf+16)=0;
-        draw_text_right(cv,2,rx+rw-14,y+1,buf,num_col);
-        draw_slider_bar(cv,rx+14,y+36,rw-28,val,-CAL_LIM,CAL_LIM,1,bar_col,focus,0);
+        draw_number(cv,rx+14,y,rw-28,rh,focus,val,0,-CAL_LIM,CAL_LIM,buf);
     }
     int sb_x=rx+rw+6, sb_y=ry0, sb_h=vis*(rh+gap)-gap;
     fill_rrect(cv,sb_x,sb_y,4,sb_h,2,RGBA(34,38,48,255));
@@ -3137,12 +3079,12 @@ static void render_bind(cv_t *cv,const gx9_ui_state_t *st){
     static const char *const kn[]={"长按 DISP","长按 Fn1","长按 AF/AE LOCK"};
     static const char *const ke[]={"Hold DISP","Hold Fn1","Hold AF/AE LOCK"};
     for(u32 i=0;i<3;i++){
-        int y=76+108*i,sel=st->bind_row==i;
-        fill_rrect(cv,64,y,736,88,12,sel?C_CARD_HI:C_CARD);
-        stroke_rrect(cv,64,y,736,88,12,sel?2:1,sel?cv->accent:C_BORDER);
-        draw_text(cv,2,92,y+24,L(st,kn[i],ke[i]),C_TXT);
+        int y=54+LIST_STEP*i,sel=st->bind_row==i;
+        int ty=y+(LIST_H-font_lh(2))/2;
+        draw_card(cv,185,y,494,LIST_H,sel);
+        draw_text(cv,2,205,ty,L(st,kn[i],ke[i]),C_TXT);
         int n=(st->bind_map>>(2*i))&3;
-        draw_text_right(cv,2,772,y+24,L(st,cn[n],en[n]),sel?cv->accent:C_TXT_SUB);
+        draw_text_right(cv,2,659,ty,L(st,cn[n],en[n]),sel?cv->accent:C_TXT_SUB);
     }
     draw_nav_bar(cv,st,"↑↓",L(st,"选择","Select"),"←→",L(st,"切换","Change"),"SET",L(st,"切换","Change"),"DEL",L(st,"返回","Back"));
 }
@@ -3174,8 +3116,8 @@ static void render_page_tools(cv_t *cv, const gx9_ui_state_t *st)
         draw_text_center(cv,1,mid,ly+299,lw-12,text,C_TXT);
     }else draw_text_center(cv,1,mid,ly+299,lw-12,L(st,"未知","Unknown"),C_TXT_DIM);
 
-    /* Right 4-Item System List (Row 0 = Display, LUT Manager, Config, Disable) */
-    int rx = 352, rw = 494, ry0 = 54, rh = 68, gap = 10;
+    /* System settings */
+    int rx = LIST_X, rw = LIST_W, ry0 = 54, rh = LIST_H, gap = LIST_STEP-LIST_H;
     static const char * const tl_cn[5] = { "显示", "LUT 管理", "配置备份", "临时关闭","按键绑定" };
     static const char * const tl_en[5] = { "Display", "LUT Manager", "Config", "Disable","Shortcuts" };
     static const char * const bak_cn[3] = { "备份", "恢复", "重置" };
@@ -3184,8 +3126,7 @@ static void render_page_tools(cv_t *cv, const gx9_ui_state_t *st)
     for (u32 row = 0u; row < 5u; row++) {
         int y = ry0 + (int)row * (rh + gap);
         int foc = (st->tools_row == row);
-        fill_rrect(cv, rx, y, rw, rh, 12, foc ? C_CARD_HI : C_CARD);
-        stroke_rrect(cv, rx, y, rw, rh, 12, foc ? 2 : 1, foc ? cv->accent : C_BORDER);
+        draw_card(cv, rx, y, rw, rh, foc);
         int ty_c = y + (rh - font_lh(f_md)) / 2;
         draw_text(cv, f_md, rx + 20, ty_c, L(st, tl_cn[row], tl_en[row]), (row == 3u && foc) ? C_RED : C_TXT);
 
@@ -3205,7 +3146,7 @@ static void render_page_tools(cv_t *cv, const gx9_ui_state_t *st)
             draw_text_right(cv, f_md, rx + rw - 18, ty_c,
                             ui_is_en(st) ? bak_en[st->tools_bak_op % 3u] : bak_cn[st->tools_bak_op % 3u],
                             foc ? cv->accent : C_TXT_SUB);
-        } else if(row==4u){draw_text_right(cv,2,rx+rw-18,ty_c,"▶",cv->accent);
+        } else if(row==4u){draw_text_right(cv,2,rx+rw-18,ty_c,"▶",foc ? cv->accent : C_TXT_SUB);
         } else {
             draw_text_right(cv, f_sm, rx + rw - 18, y + (rh - font_lh(f_sm)) / 2,
                             L(st, "SET 确认", "SET Confirm"), foc ? C_RED : C_TXT_SUB);
@@ -3296,18 +3237,16 @@ static void render_page_lut_mgr(cv_t *cv, const gx9_ui_state_t *st)
                      all_on ? L(st, "AE锁 全部关闭", "AE Disable All") : L(st, "AE锁 全部启用", "AE Enable All"),
                      C_TXT);
 
-    /* Right Scrollable SD LUT List (x=324..838, y=54..434, 7 rows) */
-    int rx = 324, rw = 514, ry0 = 54, rh = 50, gap = 4;
+    /* Scrollable SD LUT list */
+    int rx = LIST_X, rw = LIST_W, ry0 = 54, rh = LIST_H, gap = LIST_STEP-LIST_H;
     if (st->lmgr_count == 0u) {
         fill_rrect(cv, rx, ry0, rw, 380, 14, C_CARD);
         stroke_rrect(cv, rx, ry0, rw, 380, 14, 1, C_BORDER);
         draw_text_center(cv, 2u, rx + rw / 2, ry0 + 136, rw - 40, L(st, "未发现 .cube 文件", "No .cube Files Found"), C_TXT);
         draw_text_center(cv, 1u, rx + rw / 2, ry0 + 186, rw - 40, L(st, "将 .cube 放入 LUTS 按 Fn1 扫描", "Place .cube in LUTS and press Fn1"), C_TXT_SUB);
     } else {
-        u32 vis = 7u;
-        u32 lsc = st->lmgr_scroll;
-        if (st->lmgr_count <= vis) lsc = 0u;
-        else if (lsc > st->lmgr_count - vis) lsc = st->lmgr_count - vis;
+        u32 vis = LIST_ROWS;
+        u32 lsc = list_top(st->lmgr_row, st->lmgr_scroll, st->lmgr_count);
         for (u32 vi = 0u; vi < vis; vi++) {
             u32 idx = lsc + vi;
             if (idx >= st->lmgr_count) break;
@@ -3315,8 +3254,7 @@ static void render_page_lut_mgr(cv_t *cv, const gx9_ui_state_t *st)
             int foc = (st->lmgr_row == idx);
             int on  = ((st->lmgr_en_mask >> idx) & 1u) ? 1 : 0;
             u32 sz  = st->lmgr_sizes[idx];
-            fill_rrect(cv, rx, y, rw, rh, 10, foc ? C_CARD_HI : C_CARD);
-            stroke_rrect(cv, rx, y, rw, rh, 10, foc ? 2 : 1, foc ? cv->accent : C_BORDER);
+            draw_card(cv, rx, y, rw, rh, foc);
             fill_circle(cv, rx + 20, y + rh / 2, 5, on ? cv->accent : C_TXT_DIM);
             draw_text_clip(cv, f_sm, rx + 36, y + (rh - font_lh(f_sm)) / 2, rw - 196,
                            st->lmgr_names[idx] ? st->lmgr_names[idx] : "",
@@ -3394,7 +3332,7 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
         return 1;
     }
 
-    /* Header interactive pills (Back & LUT ON/OFF) */
+    /* Preserve the original Back and LUT touch shortcuts. */
     if (ty < 48) {
         if (st->page == UI_PAGE_CAL && st->cal.zoom) {
             out->kind = UI_HIT_BACK; return 1;
@@ -3407,6 +3345,25 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
             out->kind = UI_HIT_TOGGLE_LUT; return 1;
         }
         return 0;
+    }
+
+    /* Scrollbar gestures change focus without activating a setting. */
+    if (tx >= 838 && ty >= 54 && ty < 434) {
+        int edge = LIST_X+LIST_W, height = 380;
+        u32 count = 0;
+        switch (st->page) {
+        case UI_PAGE_FINETUNE: height = FT_STEP*(LIST_ROWS-1)+FT_H; count = 9; break;
+        case UI_PAGE_ADJUST: edge = 840; count = 8; break;
+        case UI_PAGE_WATERMARK: edge = 838; count = 8; break;
+        case UI_PAGE_INTERFACE: count = 6; break;
+        case UI_PAGE_LUT_MGR: count = st->lmgr_count; break;
+        case UI_PAGE_CAL: if (!st->cal.zoom) { edge = 838; count = CAL_ITEM_COUNT; } break;
+        }
+        if (count > LIST_ROWS && tx >= edge && ty < 54+height) {
+            out->kind = UI_HIT_SCROLL;
+            out->param = ((ty-54)*(count-LIST_ROWS)+height/2)/height;
+            return 1;
+        }
     }
 
     if (st->page == UI_PAGE_HOME) {
@@ -3461,29 +3418,23 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
     }
 
     if (st->page == UI_PAGE_FINETUNE) {
-        u32 sc = (st->ft_scroll > 2u) ? 2u : st->ft_scroll;
-        for (u32 vi = 0u; vi < 7u; vi++) {
+        u32 sc = list_top(st->ft_row, st->ft_scroll, 9);
+        for (u32 vi = 0u; vi < LIST_ROWS; vi++) {
             u32 row = sc + vi;
             if (row >= 9u) break;
-            int y = 54 + (int)vi * 46;
-            if (in_rect(tx, ty, 438, y, 402, 43)) {
+            int y = 54 + (int)vi * FT_STEP;
+            if (in_rect(tx, ty, LIST_X, y, LIST_W, FT_H)) {
                 if (row < 4u || row == 7u) {
                     out->kind = UI_HIT_SLIDER; out->param = row;
-                    out->val_pct = slider_pct(tx, 452, 374);
+                    out->val_pct = slider_pct(tx, LIST_X+14, LIST_W-28);
                 } else {
                     out->kind = UI_HIT_ROW; out->param = row;
                 }
                 return 1;
             }
         }
-        if (in_rect(tx, ty, 840, 54, 18, 319)) {
-            int pct = (ty - 54) * 3 / 319;
-            if (pct < 0) pct = 0; else if (pct > 2) pct = 2;
-            out->kind = UI_HIT_ROW; out->param = 100u + (u32)pct;
-            return 1;
-        }
-        if (in_rect(tx, ty, 438, 377, 195, 46)) { out->kind = UI_HIT_FT_BTN; out->param = 0u; return 1; }
-        if (in_rect(tx, ty, 645, 377, 195, 46)) { out->kind = UI_HIT_FT_BTN; out->param = 1u; return 1; }
+        if (in_rect(tx, ty, LIST_X, FT_BUTTON_Y, FT_BUTTON_W, 46)) { out->kind = UI_HIT_FT_BTN; out->param = 0u; return 1; }
+        if (in_rect(tx, ty, LIST_X+FT_BUTTON_W+12, FT_BUTTON_Y, FT_BUTTON_W, 46)) { out->kind = UI_HIT_FT_BTN; out->param = 1u; return 1; }
         return 0;
     }
 
@@ -3497,12 +3448,12 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
         if (in_rect(tx, ty, (int)ADJ_LV_X, (int)ADJ_LV_Y, (int)ADJ_LV_W, (int)ADJ_LV_H)) {
             out->kind = UI_HIT_PEEK; return 1;
         }
-        u32 sc = (st->adj_scroll > 1u) ? 1u : st->adj_scroll;
-        for (u32 vi = 0u; vi < 7u; vi++) {
+        u32 sc = list_top(st->adj_row, st->adj_scroll, 8);
+        for (u32 vi = 0u; vi < LIST_ROWS; vi++) {
             u32 idx = sc + vi;
             if (idx >= 8u) break;
-            int y = 54 + (int)vi * 55;
-            if (in_rect(tx, ty, 438, y, 402, 51)) {
+            int y = 54 + (int)vi * LIST_STEP;
+            if (in_rect(tx, ty, 438, y, 402, LIST_H)) {
                 if (idx && idx <= 6u) {
                     out->kind = UI_HIT_SLIDER; out->param = idx;
                     out->val_pct = slider_pct(tx, 452, 374);
@@ -3521,8 +3472,8 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
             if (in_rect(tx, ty, bx, 96, 48, 56)) { out->kind = UI_HIT_HSL_BAND; out->param = i; return 1; }
         }
         for (u32 k = 0u; k < 3u; k++) {
-            int y = 176 + (int)k * 86;
-            if (in_rect(tx, ty, 414, y, 432, 76)) {
+            int y = 176 + (int)k * LIST_STEP;
+            if (in_rect(tx, ty, 414, y, 432, LIST_H)) {
                 out->kind = UI_HIT_SLIDER; out->param = k + 1u;
                 out->val_pct = slider_pct(tx, 432, 396);
                 return 1;
@@ -3533,24 +3484,25 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
 
     if (st->page == UI_PAGE_ASSIST) {
         for (u32 row = 0u; row < 5u; row++) {
-            int y = 54 + (int)row * 78;
-            if (in_rect(tx, ty, 352, y, 494, 68)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
+            int y = 54 + (int)row * LIST_STEP;
+            if (in_rect(tx, ty, LIST_X, y, LIST_W, LIST_H)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
         }
         return 0;
     }
 
     if (st->page == UI_PAGE_GRID) {
         for (u32 row = 0u; row < HUD_GRID_COUNT; row++) {
-            int y = 54 + (int)row * 78;
-            if (in_rect(tx, ty, 352, y, 494, 68)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
+            int y = 54 + (int)row * LIST_STEP;
+            if (in_rect(tx, ty, LIST_X, y, LIST_W, LIST_H)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
         }
         return 0;
     }
 
     if (st->page == UI_PAGE_INTERFACE) {
-        for (u32 row = 0u; row < 6u; row++) {
-            int y = 54 + (int)row * 64;
-            if (in_rect(tx, ty, 352, y, 494, 58)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
+        u32 top = list_top(st->iface_row, st->iface_scroll, 6);
+        for (u32 vi = 0; vi < LIST_ROWS; vi++) {
+            int y = 54 + (int)vi * LIST_STEP;
+            if (in_rect(tx, ty, LIST_X, y, LIST_W, LIST_H)) { out->kind = UI_HIT_ROW; out->param = top+vi; return 1; }
         }
         return 0;
     }
@@ -3567,19 +3519,19 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
             out->kind = UI_HIT_OPEN_PAGE; out->param = UI_PAGE_WATERMARK; return 1;
         }
         for (u32 row = 0u; row < 3u; row++) {
-            int y = 54 + (int)row * 98;
-            if (in_rect(tx, ty, 352, y, 494, 86)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
+            int y = 54 + (int)row * LIST_STEP;
+            if (in_rect(tx, ty, LIST_X, y, LIST_W, LIST_H)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
         }
         return 0;
     }
 
     if (st->page == UI_PAGE_WATERMARK) {
-        u32 sc = (st->wm_scroll > 1u) ? 1u : st->wm_scroll;
-        for (u32 vi = 0u; vi < 7u; vi++) {
+        u32 sc = list_top(st->wm_row, st->wm_scroll, 8);
+        for (u32 vi = 0u; vi < LIST_ROWS; vi++) {
             u32 row = sc + vi;
             if (row >= 8u) break;
-            int y = 54 + (int)vi * 55;
-            if (in_rect(tx, ty, 424, y, 414, 51)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
+            int y = 54 + (int)vi * LIST_STEP;
+            if (in_rect(tx, ty, 424, y, 414, LIST_H)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
         }
         return 0;
     }
@@ -3599,13 +3551,10 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
         if (in_rect(tx, ty, 38, 262, 252, 48)) { out->kind = UI_HIT_ROW; out->param = 102u; return 1; }
         if (in_rect(tx, ty, 38, 320, 252, 46)) { out->kind = UI_HIT_ROW; out->param = 100u; return 1; }
         if (in_rect(tx, ty, 38, 376, 252, 46)) { out->kind = UI_HIT_ROW; out->param = 101u; return 1; }
-        if (st->lmgr_count > 0u && in_rect(tx, ty, 324, 54, 514, 378)) {
-            u32 vi = (u32)((ty - 54) / 54);
-            u32 lsc = st->lmgr_scroll;
-            if (st->lmgr_count <= 7u) lsc = 0u;
-            else if (lsc > st->lmgr_count - 7u) lsc = st->lmgr_count - 7u;
-            u32 idx = lsc + vi;
-            if (vi < 7u && idx < st->lmgr_count) {
+        if (st->lmgr_count && in_rect(tx, ty, 352, 54, 494, 380)) {
+            u32 vi = (u32)((ty - 54) / LIST_STEP);
+            u32 idx = list_top(st->lmgr_row, st->lmgr_scroll, st->lmgr_count) + vi;
+            if ((ty-54)%LIST_STEP < LIST_H && idx < st->lmgr_count) {
                 out->kind = UI_HIT_ROW; out->param = idx; return 1;
             }
         }
@@ -3617,15 +3566,10 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
             out->kind = UI_HIT_BACK;
             return 1;
         }
-        int vis=6, sc=cal_limit(st->cal.scroll,0,CAL_ITEM_COUNT-vis);
-        if(in_rect(tx,ty,838,54,26,366)){
-            out->kind=UI_HIT_ROW;
-            out->param=100u+(u32)cal_limit(((ty-54)*(CAL_ITEM_COUNT-vis)+183)/366,0,CAL_ITEM_COUNT-vis);
-            return 1;
-        }
-        if(in_rect(tx,ty,456,54,382,366)){
-            int vi=(ty-54)/62, idx=sc+vi;
-            if(vi>=0 && vi<vis && (ty-54)%62<56 && idx<CAL_ITEM_COUNT){
+        int vis=LIST_ROWS, sc=list_top(st->cal.row,st->cal.scroll,CAL_ITEM_COUNT);
+        if(in_rect(tx,ty,456,54,382,380)){
+            int vi=(ty-54)/LIST_STEP, idx=sc+vi;
+            if(vi>=0 && vi<vis && (ty-54)%LIST_STEP<LIST_H && idx<CAL_ITEM_COUNT){
                 out->kind=UI_HIT_SLIDER;out->param=(u32)idx;
                 out->val_pct=cal_limit(((tx-470)*100+177)/354,0,100);
                 return 1;
@@ -3653,13 +3597,13 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
         return 0;
     }
     if(st->page==UI_PAGE_BIND){
-        for(u32 i=0;i<3;i++)if(in_rect(tx,ty,64,76+108*i,736,88)){out->kind=UI_HIT_ROW;out->param=i;return 1;}
+        for(u32 i=0;i<3;i++)if(in_rect(tx,ty,185,54+LIST_STEP*i,494,LIST_H)){out->kind=UI_HIT_ROW;out->param=i;return 1;}
         return 0;
     }
     if (st->page == UI_PAGE_TOOLS) {
         for (u32 row = 0u; row < 5u; row++) {
-            int y = 54 + (int)row * 78;
-            if (in_rect(tx, ty, 352, y, 494, 68)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
+            int y = 54 + (int)row * LIST_STEP;
+            if (in_rect(tx, ty, LIST_X, y, LIST_W, LIST_H)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
         }
         return 0;
     }
