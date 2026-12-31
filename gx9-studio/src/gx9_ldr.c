@@ -560,6 +560,7 @@ static void init_default_prefs(void)
     g_ui.logo=0;
     g_ui.hud_level_on = 1u;
     g_ui.hud_grid = HUD_GRID_OFF;g_ui.bind_map=3;
+    g_ui.lvf_off_idx = LVF_OFF_STOCK;
     g_wm.enabled = 0u;
     g_wm.style   = WM_STYLE_WHITE_BAR;
     g_wm.pos     = WM_POS_BR;
@@ -1263,6 +1264,7 @@ static int gx9_save_cfg_path(const char *path)
     io->fav_count    = (u16)g_ldr.fav_count;
     io->prefs       = g_prefs;
     io->prefs.ui_scale = (u8)(2u | ((g_ui.hud_grid & 7u) << 4));
+    io->prefs.anim_on  = (u8)((g_prefs.anim_on & 1u) | ((g_ui.lvf_off_idx & 7u) << 4));
     io->wm          = g_wm;
     for (u32 i = 0u; i < g_ldr.fav_count && i < MAX_FAVS; i++) io->favs[i] = g_favs[i];
     fw_memcpy(io->recipes, g_recipes, sizeof(g_recipes));
@@ -1369,6 +1371,10 @@ static int gx9_load_cfg_path(const char *path)
         g_prefs = io->prefs;
         u8 saved_grid = (io->prefs.ui_scale >> 4) & 7u;
         g_ui.hud_grid = (saved_grid < HUD_GRID_COUNT) ? saved_grid : HUD_GRID_OFF;
+        u8 saved_lvf = (io->prefs.anim_on >> 4) & 7u;
+        g_prefs.anim_on &= 1u;
+        g_ui.lvf_off_idx = (saved_lvf < LVF_OFF_COUNT) ? saved_lvf : LVF_OFF_STOCK;
+        { extern void gx9_apply_lvf_off_patch(void); gx9_apply_lvf_off_patch(); }
         if (g_prefs.theme >= UI_THEME_COUNT) g_prefs.theme = UI_THEME_GOLD;
         g_prefs.ui_scale = 2u;
         if (g_prefs.nav_mode >= UI_NAV_COUNT) g_prefs.nav_mode = UI_NAV_FULL;
@@ -3018,6 +3024,46 @@ static void gx9_unpatch_branch_if_ours(u32 site, u32 orig, void (*tramp)(void))
     }
 }
 
+static u32 encode_thumb2_movw(u32 rd, u16 imm)
+{
+    u32 imm4 = (imm >> 12) & 0xfu;
+    u32 i    = (imm >> 11) & 1u;
+    u32 imm3 = (imm >> 8)  & 7u;
+    u32 imm8 = imm & 0xffu;
+    u32 hw1  = 0xf240u | (i << 10) | imm4;
+    u32 hw2  = (imm3 << 12) | ((rd & 0xfu) << 8) | imm8;
+    return hw1 | (hw2 << 16);
+}
+
+static void gx9_patch_movw_safe(u32 site, u32 orig, u32 rd, u16 imm)
+{
+    u32 want = encode_thumb2_movw(rd, imm);
+    u32 cur = *(volatile u32 *)site;
+    if (cur == want) return;
+    /* Only overwrite if site holds original instruction or our own movw Rd, #imm16 */
+    if (cur == orig || (cur & 0x8f00fbf0u) == (0x0000f240u | ((rd & 0xfu) << 24))) {
+        patch_u32(site, want);
+    }
+}
+
+void gx9_apply_lvf_off_patch(void)
+{
+    static const u16 sec_tbl[LVF_OFF_COUNT] = { 60u, 15u, 20u, 30u, 45u };
+    u32 idx = g_ui.lvf_off_idx % LVF_OFF_COUNT;
+    u16 dur_ms = (u16)(sec_tbl[idx] * 1000u);
+    u16 tmr_ms = (u16)(dur_ms - 3000u);
+    gx9_patch_movw_safe(GX9_LVF_1M_TMR_SITE, GX9_LVF_1M_TMR_ORIG, 1u, tmr_ms);
+    gx9_patch_movw_safe(GX9_LVF_1M_DUR_SITE, GX9_LVF_1M_DUR_ORIG, 0u, dur_ms);
+    gx9_patch_movw_safe(GX9_LVF_1M_GET_SITE, GX9_LVF_1M_GET_ORIG, 0u, dur_ms);
+}
+
+static void gx9_unpatch_lvf_off(void)
+{
+    gx9_patch_movw_safe(GX9_LVF_1M_TMR_SITE, GX9_LVF_1M_TMR_ORIG, 1u, 57000u);
+    gx9_patch_movw_safe(GX9_LVF_1M_DUR_SITE, GX9_LVF_1M_DUR_ORIG, 0u, 60000u);
+    gx9_patch_movw_safe(GX9_LVF_1M_GET_SITE, GX9_LVF_1M_GET_ORIG, 0u, 60000u);
+}
+
 typedef struct { u32 site; u32 orig; void (*tramp)(void); } gx9_hook_desc_t;
 
 static const gx9_hook_desc_t g_grain_sites[12] = {
@@ -3077,6 +3123,7 @@ static void gx9_unpatch_all_if_ours(void)
     for (u32 i = 0u; i < 12u; i++) {
         gx9_unpatch_site_if_ours(g_grain_sites[i].site, g_grain_sites[i].orig, g_grain_sites[i].tramp);
     }
+    gx9_unpatch_lvf_off();
 }
 
 static int gx9_install_hooks(void)
@@ -3093,6 +3140,7 @@ static int gx9_install_hooks(void)
         if (gx9_ensure_hook(g_grain_sites[i].site, g_grain_sites[i].orig, g_grain_sites[i].tramp)) g_ok++;
     }
     g_ldr.grain_hook_ok = g_ok;
+    gx9_apply_lvf_off_patch();
     if (g_ldr.key_hook_ok && g_ldr.hud_hook_ok && !g_ldr.disabled_session)
         gx9_level_background(1);
     return (g_ldr.key_hook_ok && g_ldr.hud_hook_ok) ? 1 : 0;
@@ -4997,6 +5045,10 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
                 case 3u: g_prefs.custom_hud_on ^= 1u; break;
                 case 4u: g_ui.page = UI_PAGE_CAL; *dirty_out = DIRTY_FULL; return 1;
                 case 5u: g_prefs.anim_on       ^= 1u; break;
+                case 6u:
+                    g_ui.lvf_off_idx = (u8)((g_ui.lvf_off_idx + 1u) % LVF_OFF_COUNT);
+                    gx9_apply_lvf_off_patch();
+                    break;
             }
             g_cfg_dirty = 1u; g_cfg_wait_ticks = 0u;
             *dirty_out = DIRTY_FULL; return 1;
@@ -5973,7 +6025,7 @@ static int gx9_ldr_step(void)
                 g_ui.page = UI_PAGE_TOOLS; dirty = DIRTY_FULL;
             } else {
                 if (ud != 0) {
-                    int nr = ((int)g_ui.iface_row + ud) % 6; if (nr < 0) nr += 6;
+                    int nr = ((int)g_ui.iface_row + ud) % 7; if (nr < 0) nr += 7;
                     g_ui.iface_row = (u32)nr;
                     dirty = DIRTY_FULL;
                 }
@@ -5998,6 +6050,13 @@ static int gx9_ldr_step(void)
                             case 2u: g_prefs.lv_badge_on   ^= 1u; break;
                             case 3u: g_prefs.custom_hud_on ^= 1u; break;
                             case 5u: g_prefs.anim_on       ^= 1u; break;
+                            case 6u: {
+                                int lv = ((int)g_ui.lvf_off_idx + step) % (int)LVF_OFF_COUNT;
+                                if (lv < 0) lv += (int)LVF_OFF_COUNT;
+                                g_ui.lvf_off_idx = (u8)lv;
+                                gx9_apply_lvf_off_patch();
+                                break;
+                            }
                         }
                         g_cfg_dirty = 1u;
                         g_cfg_wait_ticks = 0u;

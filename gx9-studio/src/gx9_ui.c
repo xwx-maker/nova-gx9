@@ -2233,17 +2233,23 @@ static void render_page_interface(cv_t *cv, const gx9_ui_state_t *st)
                          "Hold MENU: NOVA Home\nSystem ▶ Shortcuts"),
                    C_TXT_SUB);
 
-    /* Right Settings List (6 spacious 58px rows; Screen Color Cal moved here from System!) */
-    int rx = 352, rw = 494, ry0 = 54, rh = 58, gap = 6;
-    static const char * const if_cn[6] = {
+    /* Right Settings List (7 rows; 49px + 6px gap = 379px, matches left card) */
+    int rx = 352, rw = 494, ry0 = 54, rh = 49, gap = 6;
+    static const char * const if_cn[7] = {
         "语言", "操作导航",
-        "HUD LUT 图标", "极简取景 HUD", "屏显校色", "进入动画"
+        "HUD LUT 图标", "极简取景 HUD", "屏显校色", "进入动画", "自动关屏"
     };
-    static const char * const if_en[6] = {
+    static const char * const if_en[7] = {
         "Language", "Nav Bar",
-        "HUD LUT Badge", "Minimal HUD", "LCD match", "Animation"
+        "HUD LUT Badge", "Minimal HUD", "LCD match", "Animation", "Auto Off"
     };
-    for (u32 row = 0u; row < 6u; row++) {
+    static const char * const lvf_cn[LVF_OFF_COUNT] = {
+        "原厂 1M", "15s", "20s", "30s", "45s"
+    };
+    static const char * const lvf_en[LVF_OFF_COUNT] = {
+        "Stock 1M", "15s", "20s", "30s", "45s"
+    };
+    for (u32 row = 0u; row < 7u; row++) {
         int y = ry0 + (int)row * (rh + gap);
         int foc = (st->iface_row == row);
         fill_rrect(cv, rx, y, rw, rh, 12, foc ? C_CARD_HI : C_CARD);
@@ -2268,8 +2274,13 @@ static void render_page_interface(cv_t *cv, const gx9_ui_state_t *st)
         } else if (row == 4u) {
             draw_text_right(cv, f_sm, rx + rw - 18, y + (rh - font_lh(f_sm)) / 2,
                             "24 / sRGB  ▶", foc ? cv->accent : C_TXT_SUB);
-        } else {
+        } else if (row == 5u) {
             draw_toggle(cv,rx+rw-70,y+(rh-28)/2,st->prefs.anim_on,cv->accent,big);
+        } else {
+            u32 li = st->lvf_off_idx % LVF_OFF_COUNT;
+            draw_text_right(cv, f_md, rx + rw - 18, ty_c,
+                            ui_is_en(st) ? lvf_en[li] : lvf_cn[li],
+                            foc ? cv->accent : C_TXT_SUB);
         }
     }
 
@@ -3548,9 +3559,9 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
     }
 
     if (st->page == UI_PAGE_INTERFACE) {
-        for (u32 row = 0u; row < 6u; row++) {
-            int y = 54 + (int)row * 64;
-            if (in_rect(tx, ty, 352, y, 494, 58)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
+        for (u32 row = 0u; row < 7u; row++) {
+            int y = 54 + (int)row * 55;
+            if (in_rect(tx, ty, 352, y, 494, 49)) { out->kind = UI_HIT_ROW; out->param = row; return 1; }
         }
         return 0;
     }

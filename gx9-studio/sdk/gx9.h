@@ -369,6 +369,19 @@ static inline int gx9_st_plain_liveview(void) { return gx9_st_cam_mode() == 1 &&
 #define GX9_GRAIN_BLUR_SITE4    0x0403b9d4u
 #define GX9_GRAIN_BLUR_ORIG4    0xf9ccf000u
 
+/* ---- Verified Native Auto LVF/Monitor Off (1MIN slot override) Sites (DC-GX9 v1.5 program.bin) ----
+ * Stock firmware case 7 (menu "1MIN") in 0x04259772 loads 57000 ms (+3s pre-dim = 60s),
+ * while 0x042596e0 and 0x0418cdd8 load 60000 ms. Firmware already has native 15s (12000+3000)
+ * and 30s (27000+3000) cases in the same switch tables, so patching these 3 movw instructions
+ * dynamically overrides the 1MIN slot to 15s/20s/30s/45s/60s with 100% native power/BT/GPS flow.
+ */
+#define GX9_LVF_1M_TMR_SITE     0x042597b2u           /* movw r1, #57000 (0x61a8f64d) */
+#define GX9_LVF_1M_TMR_ORIG     0x61a8f64du
+#define GX9_LVF_1M_DUR_SITE     0x042596f6u           /* movw r0, #60000 (0x2060f64e) */
+#define GX9_LVF_1M_DUR_ORIG     0x2060f64eu
+#define GX9_LVF_1M_GET_SITE     0x0418cdfcu           /* movw r0, #60000 (0x2060f64e) */
+#define GX9_LVF_1M_GET_ORIG     0x2060f64eu
+
 /* ---- Remaining Targets for Deeper Offline RE ----
  * - Key scan loop hook site (KEY_SCAN / KEY_SITE) around GX9_KEY_STATE_BASE (0x05ec6eb4)
  * - Variable pool APIs (ref_mpl / pget_mpl / rel_mpl)

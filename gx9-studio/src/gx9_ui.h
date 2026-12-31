@@ -171,6 +171,15 @@ enum {
     UI_LANG_COUNT = 2u,
 };
 
+enum {
+    LVF_OFF_STOCK = 0u, /* 原厂 1M (60s, default opt-in) */
+    LVF_OFF_15S   = 1u,
+    LVF_OFF_20S   = 2u,
+    LVF_OFF_30S   = 3u,
+    LVF_OFF_45S   = 4u,
+    LVF_OFF_COUNT = 5u,
+};
+
 typedef struct {
     u8 theme;
     u8 ui_scale;   /* 0=标准, 1=放大, 2=超大 (default 1 = 放大!) */
@@ -227,6 +236,7 @@ typedef struct {
     u8 hud_level_on;      /* 1 = draw minimalist edge spirit level (default ON, persisted via reserved_ovl bit 0) */
     u8 bind_row,bind_map; u8 hud_grid;          /* HUD_GRID_* composition grid overlay */
     u8 cool_edge;         /* 0..9 cool gray-cyan edge tint for vignette (global texture setting) */
+    u8 lvf_off_idx;       /* LVF_OFF_* native Auto LVF/Monitor Off (1MIN slot override) */
     gx9_rename_t rename;
     gx9_cal_t cal;
     const gx9_cal_photo_t *cal_photo;
