@@ -31,7 +31,10 @@ static const char * const g_grain_names[GX9_GRAIN_COUNT] = {
 };
 
 /* Static work buffers (~3.3 KiB total in BSS); signed i8 centered at 0 for fast inner loop */
-static signed char g_ring[3][GRAIN_STRIP + 8u];
+/* Packed stores into byte storage require aligned rows and alias-safe access. */
+typedef u32 grain_word_t __attribute__((__may_alias__));
+static signed char g_ring[3][GRAIN_STRIP + 8u] __attribute__((aligned(4)));
+_Static_assert(sizeof g_ring[0] % 4u == 0, "grain row alignment");
 static signed char g_lrow[2][(GRAIN_STRIP >> 1) + 8u];
 static signed char g_gauss[256];
 static u8          g_amp[256];
@@ -105,7 +108,7 @@ static void fill_noise_row(signed char *dst, u32 cnt, u32 seed, u32 nx0, u32 ny)
     const signed char *g = g_gauss;
     u32 st = fmix32(seed ^ (ny * 0x9e3779b9u) ^ (nx0 * 0x85ebca6bu)) | 1u;
     u32 i = 0u;
-    u32 *d32 = (u32 *)(void *)dst;
+    grain_word_t *d32 = (grain_word_t *)(void *)dst;
     for (; i + 4u <= cnt; i += 4u) {
         st ^= st << 13; st ^= st >> 17; st ^= st << 5;
         *d32++ = (u32)(u8)g[st & 0xffu]

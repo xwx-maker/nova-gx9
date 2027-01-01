@@ -489,6 +489,10 @@ static void fast_fill_u8(u8 *dst, u8 val, u32 n)
     while (n > 0u) { *dst++ = val; n--; }
 }
 
+/* The Y/C planes are byte arrays, including in the host renderer. */
+typedef u32 gallery_word_t __attribute__((__may_alias__));
+typedef u16 gallery_pair_t __attribute__((__may_alias__));
+
 int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 src_stride,
                                  u32 src_y_base, u32 src_h,
                                  u8 *dy, u8 *dc, u32 fmt, u32 w, u32 h, u32 stride,
@@ -590,7 +594,7 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
             int a1 = (int)src_y[s1], p1 = a1 + ((((int)src_y[s1 + 1u] - a1) * f1 + 128) >> 8);
             int a2 = (int)src_y[s2], p2 = a2 + ((((int)src_y[s2 + 1u] - a2) * f2 + 128) >> 8);
             int a3 = (int)src_y[s3], p3 = a3 + ((((int)src_y[s3 + 1u] - a3) * f3 + 128) >> 8);
-            *(u32 *)(oy_in + i) = (u32)(u8)p0 | ((u32)(u8)p1 << 8) | ((u32)(u8)p2 << 16) | ((u32)(u8)p3 << 24);
+            *(gallery_word_t *)(oy_in + i) = (u32)(u8)p0 | ((u32)(u8)p1 << 8) | ((u32)(u8)p2 << 16) | ((u32)(u8)p3 << 24);
         }
         for (; i < safe_iw; i++) {
             u32 sx = sx_q16 >> 16;
@@ -623,7 +627,7 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
             if ((((unsigned long)src_c | (unsigned long)oc_in) & 1u) == 0u) {
                 for (; ci < safe_cw; ci += 2u) {
                     u32 sp = (cx_q16 >> 16) & ~1u;
-                    *(u16 *)(oc_in + ci) = *(const u16 *)(src_c + sp);
+                    *(gallery_pair_t *)(oc_in + ci) = *(const gallery_pair_t *)(src_c + sp);
                     cx_q16 += cstep;
                 }
             } else {
