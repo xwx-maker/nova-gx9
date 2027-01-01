@@ -6437,7 +6437,7 @@ static int gx9_ldr_step(void)
                                      g_hud_st.fn_drawer_open != g_level_front_fn ||
                                      g_hud_st.hud_grid       != g_level_front_grid ||
                                      gx9_hud_state_sig(&g_hud_st) != g_hud_front_sig ||
-                                     (now - g_last_hud_swap_tick) >= 120u) ? 1 : 0;
+                                     (now - g_last_hud_swap_tick) >= 240u) ? 1 : 0;
                     if (need_full || was_modal) {
                         /* On Q-Menu exit (was_modal 1->0), paint BOTH OSD0 & OSD1 so any stale
                          * Q-Menu frame left on the back buffer is scrubbed and cannot re-trigger modal! */

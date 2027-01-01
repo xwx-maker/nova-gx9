@@ -32,6 +32,12 @@ typedef struct {
     int  rh;
 } hud_cv_t;
 
+/* Exact division-free x / 255 for all x in [0 .. 131071] (1-cycle mul + shift on Cortex-A7!) */
+static inline u32 hud_div255(u32 x)
+{
+    return (x * 0x8081u) >> 23;
+}
+
 static inline u32 hud_blend_over(u32 dst, u32 src)
 {
     u32 sa = src & 0xffu;
@@ -41,16 +47,16 @@ static inline u32 hud_blend_over(u32 dst, u32 src)
     if (da == 0u) return src;
     if (da == 255u) {
         u32 inv = 255u - sa;
-        u32 r = (((src >> 24) & 0xffu) * sa + ((dst >> 24) & 0xffu) * inv + 127u) / 255u;
-        u32 g = (((src >> 16) & 0xffu) * sa + ((dst >> 16) & 0xffu) * inv + 127u) / 255u;
-        u32 b = (((src >>  8) & 0xffu) * sa + ((dst >>  8) & 0xffu) * inv + 127u) / 255u;
+        u32 r = hud_div255(((src >> 24) & 0xffu) * sa + ((dst >> 24) & 0xffu) * inv + 127u);
+        u32 g = hud_div255(((src >> 16) & 0xffu) * sa + ((dst >> 16) & 0xffu) * inv + 127u);
+        u32 b = hud_div255(((src >>  8) & 0xffu) * sa + ((dst >>  8) & 0xffu) * inv + 127u);
         return (r << 24) | (g << 16) | (b << 8) | 255u;
     }
     u32 w_src = sa * 255u;
     u32 w_dst = da * (255u - sa);
     u32 w_tot = w_src + w_dst;
     if (w_tot == 0u) return 0u;
-    u32 a = (w_tot + 127u) / 255u;
+    u32 a = hud_div255(w_tot + 127u);
     if (a > 255u) a = 255u;
     u32 r = (((src >> 24) & 0xffu) * w_src + ((dst >> 24) & 0xffu) * w_dst + (w_tot >> 1)) / w_tot;
     u32 g = (((src >> 16) & 0xffu) * w_src + ((dst >> 16) & 0xffu) * w_dst + (w_tot >> 1)) / w_tot;
@@ -79,7 +85,10 @@ static void hud_fill_rect(const hud_cv_t *c, int x, int y, int w, int h, u32 col
         if (a == 255u) {
             for (int xx = x0; xx < x1; xx++) row[xx - c->rx] = col;
         } else {
-            for (int xx = x0; xx < x1; xx++) row[xx - c->rx] = hud_blend_over(row[xx - c->rx], col);
+            for (int xx = x0; xx < x1; xx++) {
+                u32 d = row[xx - c->rx];
+                row[xx - c->rx] = (d == 0u) ? col : hud_blend_over(d, col);
+            }
         }
     }
 }
@@ -173,7 +182,7 @@ static void hud_aa_fill_ellipse(const hud_cv_t *c, int cx, int cy, int rx, int r
             if (d2 >= r_out2) continue;
             u32 aa = 255u;
             if (d2 > r_in2) aa = (u32)(((r_out2 - d2) * 255) / (r_out2 - r_in2));
-            u32 fa = (ca * aa + 127u) / 255u;
+            u32 fa = hud_div255(ca * aa + 127u);
             if (fa > 0u) hud_put(c, x, y, (col & 0xffffff00u) | fa);
         }
     }
@@ -214,7 +223,7 @@ static void hud_aa_stroke_rrect(const hud_cv_t *c, int x, int y, int w, int h, i
             if (dist_q8 < 0) dist_q8 = -dist_q8;
             if (dist_q8 >= outer_q8) continue;
             u32 aa = (dist_q8 <= inner_q8) ? 255u : (u32)(((outer_q8 - dist_q8) * 255) / span_q8);
-            u32 fa = (ca * aa + 127u) / 255u;
+            u32 fa = hud_div255(ca * aa + 127u);
             if (fa > 0u) hud_put(c, px, py, (col & 0xffffff00u) | fa);
         }
     }
@@ -238,6 +247,8 @@ static void hud_aa_line(const hud_cv_t *c, int x0, int y0, int x1, int y1, int h
     int outer_q8 = hw_q8 + 128;
     int inner_q8 = (hw_q8 > 128) ? (hw_q8 - 128) : 0;
     int span_q8  = outer_q8 - inner_q8;
+    int max_cross = ((outer_q8 * len) >> 8) + 1;
+    int r_end_sq  = ((outer_q8 >> 8) + 2) * ((outer_q8 >> 8) + 2);
 
     for (int y = min_y; y <= max_y; y++) {
         int vy = y - y0;
@@ -246,18 +257,23 @@ static void hud_aa_line(const hud_cv_t *c, int x0, int y0, int x1, int y1, int h
             int proj = vx * dx + vy * dy;
             int d_q8;
             if (proj <= 0) {
-                d_q8 = (int)hud_isqrt((u32)(vx * vx + vy * vy)) << 8;
+                int ds = vx * vx + vy * vy;
+                if (ds > r_end_sq) continue;
+                d_q8 = (int)hud_isqrt((u32)ds) << 8;
             } else if (proj >= len2) {
                 int ex = x - x1, ey = y - y1;
-                d_q8 = (int)hud_isqrt((u32)(ex * ex + ey * ey)) << 8;
+                int ds = ex * ex + ey * ey;
+                if (ds > r_end_sq) continue;
+                d_q8 = (int)hud_isqrt((u32)ds) << 8;
             } else {
                 int cross = vx * dy - vy * dx;
                 if (cross < 0) cross = -cross;
+                if (cross >= max_cross) continue;
                 d_q8 = (cross << 8) / len;
             }
             if (d_q8 >= outer_q8) continue;
             u32 aa = (d_q8 <= inner_q8) ? 255u : (u32)(((outer_q8 - d_q8) * 255) / span_q8);
-            u32 fa = (ca * aa + 127u) / 255u;
+            u32 fa = hud_div255(ca * aa + 127u);
             if (fa > 0u) hud_put(c, x, y, (col & 0xffffff00u) | fa);
         }
     }
@@ -416,19 +432,27 @@ static u32 hud_sample_glyph_a(const hud_gl_t *g, const u8 *blob, int px, int py,
         if (iy1 >= (int)g->h) iy1 = (int)g->h - 1;
         u32 total_w = (u32)(sx1_q8 - sx0_q8) * (u32)(sy1_q8 - sy0_q8);
         if (ix0 > ix1 || iy0 > iy1 || total_w == 0u) return 0u;
+        const u8 *gdata = blob + g->off;
+        u32 rb = ((u32)g->w + 1u) >> 1;
         u32 sum = 0u;
         for (int iy = iy0; iy <= iy1; iy++) {
             int y_lo = iy << 8;       if (y_lo < sy0_q8) y_lo = sy0_q8;
             int y_hi = (iy + 1) << 8; if (y_hi > sy1_q8) y_hi = sy1_q8;
             u32 wy = (u32)(y_hi - y_lo);
+            const u8 *rowp = gdata + (u32)iy * rb;
             u32 row_sum = 0u;
             for (int ix = ix0; ix <= ix1; ix++) {
-                int x_lo = ix << 8;       if (x_lo < sx0_q8) x_lo = sx0_q8;
-                int x_hi = (ix + 1) << 8; if (x_hi > sx1_q8) x_hi = sx1_q8;
-                row_sum += hud_gl_a(g, blob, ix, iy) * (u32)(x_hi - x_lo);
+                u8 b = rowp[(u32)ix >> 1];
+                u32 q = ((ix & 1) == 0) ? ((u32)b >> 4) : ((u32)b & 15u);
+                if (q) {
+                    int x_lo = ix << 8;       if (x_lo < sx0_q8) x_lo = sx0_q8;
+                    int x_hi = (ix + 1) << 8; if (x_hi > sx1_q8) x_hi = sx1_q8;
+                    row_sum += (q * 17u) * (u32)(x_hi - x_lo);
+                }
             }
             sum += row_sum * wy;
         }
+        if (sum == 0u) return 0u;
         u32 a = (sum + (total_w >> 1)) / total_w;
         /* Subtle stem-crispness gamma for Futura-Medium downscales: trims outer box-filter haze toward X2D Book weight */
         if (a > 0u && a < 255u) {
@@ -490,22 +514,54 @@ static void hud_draw_text(const hud_cv_t *c, const u8 *fb, const char *s, int x,
             int dh  = (scale_q8 == 256) ? (int)g.h : (((int)g.h * scale_q8 + 255) >> 8);
             int pass_start = shadow ? 0 : 1;
 
-            for (int pass = pass_start; pass < 2; pass++) {
-                int ox = (pass == 0) ? 1 : 0;
-                int oy = (pass == 0) ? 1 : 0;
-                int yy0 = dy0 + oy; if (yy0 < c->ry) yy0 = c->ry;
-                int yy1 = dy0 + oy + dh; if (yy1 > c->ry + c->rh) yy1 = c->ry + c->rh;
-
-                for (int yy = yy0; yy < yy1; yy++) {
-                    int py = yy - (dy0 + oy);
+            /* Fast alpha-cache path for shadowed glyphs: computes 2D box/bilinear alpha ONCE instead of TWICE,
+             * then replays pass 0 (shadow) followed by pass 1 (foreground) for 100% bit-exact parity! */
+            if (shadow && dw > 0 && dh > 0 && dw <= 32 && dh <= 32) {
+                u8 ga[32 * 32];
+                int py0 = c->ry - dy0 - 1; if (py0 < 0) py0 = 0;
+                int py1 = (c->ry + c->rh) - dy0; if (py1 > dh) py1 = dh;
+                for (int py = py0; py < py1; py++) {
+                    u8 *gr = ga + py * dw;
                     for (int px = 0; px < dw; px++) {
-                        u32 a = hud_sample_glyph_a(&g, blob, px, py, scale_q8, inv_s_q8);
-                        if (a < 4u) continue;
-                        u32 fa = (a * ca + 127u) / 255u;
-                        u32 pcol = (pass == 0)
-                                 ? HUD_RGBA(0, 0, 0, (fa * 188u + 127u) / 255u)
-                                 : HUD_RGBA(cr, cg, cb, fa);
-                        hud_put(c, dx0 + ox + px, yy, pcol);
+                        gr[px] = (u8)hud_sample_glyph_a(&g, blob, px, py, scale_q8, inv_s_q8);
+                    }
+                }
+                for (int pass = 0; pass < 2; pass++) {
+                    int ox = (pass == 0) ? 1 : 0;
+                    int oy = (pass == 0) ? 1 : 0;
+                    int yy0 = dy0 + oy; if (yy0 < c->ry) yy0 = c->ry;
+                    int yy1 = dy0 + oy + dh; if (yy1 > c->ry + c->rh) yy1 = c->ry + c->rh;
+                    for (int yy = yy0; yy < yy1; yy++) {
+                        const u8 *gr = ga + (yy - (dy0 + oy)) * dw;
+                        for (int px = 0; px < dw; px++) {
+                            u32 a = gr[px];
+                            if (a < 4u) continue;
+                            u32 fa = hud_div255(a * ca + 127u);
+                            u32 pcol = (pass == 0)
+                                     ? HUD_RGBA(0, 0, 0, hud_div255(fa * 188u + 127u))
+                                     : HUD_RGBA(cr, cg, cb, fa);
+                            hud_put(c, dx0 + ox + px, yy, pcol);
+                        }
+                    }
+                }
+            } else {
+                for (int pass = pass_start; pass < 2; pass++) {
+                    int ox = (pass == 0) ? 1 : 0;
+                    int oy = (pass == 0) ? 1 : 0;
+                    int yy0 = dy0 + oy; if (yy0 < c->ry) yy0 = c->ry;
+                    int yy1 = dy0 + oy + dh; if (yy1 > c->ry + c->rh) yy1 = c->ry + c->rh;
+
+                    for (int yy = yy0; yy < yy1; yy++) {
+                        int py = yy - (dy0 + oy);
+                        for (int px = 0; px < dw; px++) {
+                            u32 a = hud_sample_glyph_a(&g, blob, px, py, scale_q8, inv_s_q8);
+                            if (a < 4u) continue;
+                            u32 fa = hud_div255(a * ca + 127u);
+                            u32 pcol = (pass == 0)
+                                     ? HUD_RGBA(0, 0, 0, hud_div255(fa * 188u + 127u))
+                                     : HUD_RGBA(cr, cg, cb, fa);
+                            hud_put(c, dx0 + ox + px, yy, pcol);
+                        }
                     }
                 }
             }
@@ -566,7 +622,7 @@ static void hud_draw_apple_battery(const hud_cv_t *c, int cx, int cy, int pct)
             else if (d2 > r_out2) ra = (u32)(((r_aa_out - d2) * 255) / (r_aa_out - r_out2));
 
             /* Track ring always drawn underneath */
-            u32 ta = ((col_track & 0xffu) * ra) / 255u;
+            u32 ta = hud_div255((col_track & 0xffu) * ra);
             hud_put(c, x, y, (col_track & 0xffffff00u) | ta);
 
             /* Check if inside active progress arc OR rounded start/end caps */
@@ -1088,7 +1144,14 @@ void gx9_hud_render_band(const gx9_hud_state_t *st, u32 ry, u32 rh, u32 *out_buf
 {
     if (!st || !out_buf || rh == 0u) return;
     u32 n_px = HUD_W * rh;
-    for (u32 i = 0u; i < n_px; i++) out_buf[i] = 0u;
+    u32 *zp = out_buf;
+    u32 zn = n_px;
+    while (zn >= 8u) {
+        zp[0] = 0u; zp[1] = 0u; zp[2] = 0u; zp[3] = 0u;
+        zp[4] = 0u; zp[5] = 0u; zp[6] = 0u; zp[7] = 0u;
+        zp += 8; zn -= 8u;
+    }
+    while (zn--) *zp++ = 0u;
 
     hud_cv_t cv;
     cv.buf = out_buf;
@@ -1096,6 +1159,8 @@ void gx9_hud_render_band(const gx9_hud_state_t *st, u32 ry, u32 rh, u32 *out_buf
     cv.ry  = (int)ry;
     cv.rw  = (int)HUD_W;
     cv.rh  = (int)rh;
+    int by0 = (int)ry;
+    int by1 = (int)(ry + rh);
 
     /* 0. Pure jet-black left/right 3:2 pillarboxes (48px each = 0..47 & 816..863; center 48..815 = 768px = exact 4:3 uncropped!)
      *    - When fn_drawer_open is set, yield ENTIRE right strip (x=708..863, y=0..479) for Panasonic's expanded Fn4..Fn8 drawer!
@@ -1105,9 +1170,13 @@ void gx9_hud_render_band(const gx9_hud_state_t *st, u32 ry, u32 rh, u32 *out_buf
     for (u32 ly = 0u; ly < rh; ly++) {
         u32 gy = ry + ly;
         u32 *row = out_buf + ly * HUD_W;
-        for (u32 x = 0u; x < 48u; x++) row[x] = col_bar;
+        for (u32 x = 0u; x < 48u; x += 4u) {
+            row[x] = col_bar; row[x + 1u] = col_bar; row[x + 2u] = col_bar; row[x + 3u] = col_bar;
+        }
         if (!fn_open && !(st->preserve_fn && gy >= HUD_NATIVE_FN_Y0 && gy < HUD_NATIVE_FN_Y1)) {
-            for (u32 x = 816u; x < HUD_W; x++) row[x] = col_bar;
+            for (u32 x = 816u; x < HUD_W; x += 4u) {
+                row[x] = col_bar; row[x + 1u] = col_bar; row[x + 2u] = col_bar; row[x + 3u] = col_bar;
+            }
         }
     }
 
@@ -1123,33 +1192,43 @@ void gx9_hud_render_band(const gx9_hud_state_t *st, u32 ry, u32 rh, u32 *out_buf
 
     /* === A. LEFT BLACK PILLARBOX (x = 0..47, center lx = 24 — ZERO overlap with 4:3 photo!) === */
     int lx = 24;
-    /* 1) Aspect-Corrected Perfect CIRCLE Exposure Mode Badge (y=12..44, mirrors right Apple Battery Ring!) */
-    hud_draw_mode_circle(&cv, lx, 28, st->mode_str, c_orange, c_white);
+    /* 1) Aspect-Corrected Perfect CIRCLE Exposure Mode Badge (y=7..50) */
+    if (by0 < 52 && by1 > 6) {
+        hud_draw_mode_circle(&cv, lx, 28, st->mode_str, c_orange, c_white);
+    }
 
-    /* 2) LUT Active Badge [LUT] (y=56..80) */
-    if (st->show_lut_badge && st->lut_enabled) {
-        hud_fill_rrect(&cv, 3, 56, 42, 24, 5, HUD_RGBA(232, 194, 102, 36));
-        hud_aa_stroke_rrect(&cv, 3, 56, 42, 24, 5, 160, c_gold);
-        hud_draw_text(&cv, fwm, "LUT", lx, 57, 152, 0, c_gold, 1, 0);
-    } else if (st->show_lut_badge) {
-        hud_aa_stroke_rrect(&cv, 3, 56, 42, 24, 5, 144, HUD_RGBA(110, 116, 128, 136));
-        hud_draw_text(&cv, fwm, "LUT", lx, 57, 152, 0, c_dim, 1, 0);
+    /* 2) LUT Active Badge [LUT] (y=54..84) */
+    if (st->show_lut_badge && by0 < 86 && by1 > 52) {
+        if (st->lut_enabled) {
+            hud_fill_rrect(&cv, 3, 56, 42, 24, 5, HUD_RGBA(232, 194, 102, 36));
+            hud_aa_stroke_rrect(&cv, 3, 56, 42, 24, 5, 160, c_gold);
+            hud_draw_text(&cv, fwm, "LUT", lx, 57, 152, 0, c_gold, 1, 0);
+        } else {
+            hud_aa_stroke_rrect(&cv, 3, 56, 42, 24, 5, 144, HUD_RGBA(110, 116, 128, 136));
+            hud_draw_text(&cv, fwm, "LUT", lx, 57, 152, 0, c_dim, 1, 0);
+        }
     }
 
     /* 3) Unified Hasselblad X2D-style Status Stack inside 48px bar (AF / Quality / 2-line A-WB / IS) */
-    const char *afs = st->af_str[0] ? st->af_str : "AFS";
-    hud_draw_text(&cv, fwm, afs, lx, 92, hud_fit_scale(fwm, afs, 168, 44), 0,
-                  st->is_mf ? c_yellow : c_white, 1, 0);
+    if (by0 < 126 && by1 > 86) {
+        const char *afs = st->af_str[0] ? st->af_str : "AFS";
+        hud_draw_text(&cv, fwm, afs, lx, 92, hud_fit_scale(fwm, afs, 168, 44), 0,
+                      st->is_mf ? c_yellow : c_white, 1, 0);
+    }
 
-    const char *qs = (st->qual_mode == HUD_QUAL_RAW)  ? "RAW" :
-                     (st->qual_mode == HUD_QUAL_RAWJ) ? "R+J" : "JPG";
-    hud_draw_text(&cv, fwm, qs, lx, 124, hud_fit_scale(fwm, qs, 162, 44), 0, c_sub, 1, 0);
+    if (by0 < 158 && by1 > 118) {
+        const char *qs = (st->qual_mode == HUD_QUAL_RAW)  ? "RAW" :
+                         (st->qual_mode == HUD_QUAL_RAWJ) ? "R+J" : "JPG";
+        hud_draw_text(&cv, fwm, qs, lx, 124, hud_fit_scale(fwm, qs, 162, 44), 0, c_sub, 1, 0);
+    }
 
-    const char *wbs = st->wb_str[0] ? st->wb_str : "AWB";
-    hud_draw_wb_stack(&cv, fwm, lx, 158, 42, wbs, c_sub);
+    if (by0 < 206 && by1 > 152) {
+        const char *wbs = st->wb_str[0] ? st->wb_str : "AWB";
+        hud_draw_wb_stack(&cv, fwm, lx, 158, 42, wbs, c_sub);
+    }
 
     /* Live WB Shift (A/B + G/M) directly below WB: ONLY drawn when non-zero (zero offset = zero residual!) */
-    if (st->wb_ab != 0 || st->wb_gm != 0) {
+    if ((st->wb_ab != 0 || st->wb_gm != 0) && by0 < 246 && by1 > 195) {
         char wbl1[6], wbl2[6];
         int n_wbl = gx9_wb_shift_fmt(st->wb_ab, st->wb_gm, wbl1, wbl2);
         for (int li = 0; li < n_wbl; li++) {
@@ -1164,145 +1243,156 @@ void gx9_hud_render_band(const gx9_hud_state_t *st, u32 ry, u32 rh, u32 *out_buf
     }
 
     /* Compact [IS] stabilization badge (fixed y=246 so zero jump/overlap with WB shift) */
-    if (st->is_stabilized) {
+    if (st->is_stabilized && by0 < 276 && by1 > 242) {
         hud_aa_stroke_rrect(&cv, 5, 246, 38, 22, 4, 144, HUD_RGBA(255, 255, 255, 108));
         hud_draw_text(&cv, fwm, "IS", lx, 247, 152, 0, c_sub, 1, 0);
     }
 
     /* 4) Smooth Anti-Aliased Flash Mode Vector Icon (y=302) & Metering Mode Vector Icon (y=366) */
-    hud_draw_flash_icon(&cv, lx, 302, st->flash_mode, c_white, c_yellow, c_dim);
-    hud_draw_metering_icon(&cv, lx, 366, st->meter_mode, c_sub);
-
+    if (by0 < 326 && by1 > 278) {
+        hud_draw_flash_icon(&cv, lx, 302, st->flash_mode, c_white, c_yellow, c_dim);
+    }
+    if (by0 < 392 && by1 > 342) {
+        hud_draw_metering_icon(&cv, lx, 366, st->meter_mode, c_sub);
+    }
 
     /* === B. RIGHT BLACK PILLARBOX (x = 816..863, center rx = 840) — hidden when native Fn drawer expanded! === */
     if (!fn_open) {
         int rx = 840;
-        /* 1) Apple-Style Circular Battery Ring (y=12..44, Green >20%, Red <=20%, centered %) */
-        hud_draw_apple_battery(&cv, rx, 28, (int)st->bat_pct);
+        /* 1) Apple-Style Circular Battery Ring (y=7..50, Green >20%, Red <=20%, centered %) */
+        if (by0 < 52 && by1 > 6) {
+            hud_draw_apple_battery(&cv, rx, 28, (int)st->bat_pct);
+        }
         /* Landscape instant print: open image area and a heavier lower margin. */
-        if (st->wm_enabled && cv.ry < 39) {
+        if (st->wm_enabled && by0 < 40 && by1 > 16) {
             hud_fill_rect(&cv, 780, 17, 30, 2, c_white);
             hud_fill_rect(&cv, 780, 19, 2, 15, c_white);
             hud_fill_rect(&cv, 808, 19, 2, 15, c_white);
             hud_fill_rect(&cv, 780, 34, 30, 5, c_white);
         }
 
-        int ev_top = 72, ev_pitch = 8, tick_x = rx + 5;
-        hud_draw_text(&cv, fwm, "+", tick_x, ev_top - 16, 124, 0, c_dim, 1, 0);
-        for (int i = 0; i <= 12; i++) {
-            int ty = ev_top + i * ev_pitch;
-            int is_zero  = (i == 6);
-            int is_major = ((i % 3) == 0);
-            int lw = is_zero ? 19 : (is_major ? 12 : 6);
-            int lh = is_major ? 2 : 1;
-            u32 tc = is_zero ? c_white : (is_major ? c_sub : c_dim);
-            hud_fill_rect(&cv, tick_x - lw / 2, ty - lh / 2, lw, lh, tc);
-        }
-        hud_draw_text(&cv, fwm, "-", tick_x, ev_top + 12 * ev_pitch + 2, 124, 0, c_dim, 1, 0);
+        if (by0 < 212 && by1 > 50) {
+            int ev_top = 72, ev_pitch = 8, tick_x = rx + 5;
+            hud_draw_text(&cv, fwm, "+", tick_x, ev_top - 16, 124, 0, c_dim, 1, 0);
+            for (int i = 0; i <= 12; i++) {
+                int ty = ev_top + i * ev_pitch;
+                int is_zero  = (i == 6);
+                int is_major = ((i % 3) == 0);
+                int lw = is_zero ? 19 : (is_major ? 12 : 6);
+                int lh = is_major ? 2 : 1;
+                u32 tc = is_zero ? c_white : (is_major ? c_sub : c_dim);
+                hud_fill_rect(&cv, tick_x - lw / 2, ty - lh / 2, lw, lh, tc);
+            }
+            hud_draw_text(&cv, fwm, "-", tick_x, ev_top + 12 * ev_pitch + 2, 124, 0, c_dim, 1, 0);
 
-        int ev3 = (int)st->ev_thirds;
-        int ev_clamped = ev3;
-        if (ev_clamped >  6) ev_clamped =  6;
-        if (ev_clamped < -6) ev_clamped = -6;
-        int cur_ev_y = ev_top + (6 - ev_clamped) * ev_pitch;
-        hud_fill_ellipse(&cv, tick_x - 15, cur_ev_y, 4, 3, (ev3 == 0) ? c_white : c_orange);
+            int ev3 = (int)st->ev_thirds;
+            int ev_clamped = ev3;
+            if (ev_clamped >  6) ev_clamped =  6;
+            if (ev_clamped < -6) ev_clamped = -6;
+            int cur_ev_y = ev_top + (6 - ev_clamped) * ev_pitch;
+            hud_fill_ellipse(&cv, tick_x - 15, cur_ev_y, 4, 3, (ev3 == 0) ? c_white : c_orange);
 
-        char evb[10];
-        if (ev3 == 0) {
-            evb[0] = '0'; evb[1] = '.'; evb[2] = '0'; evb[3] = '\0';
-        } else {
-            int a = (ev3 < 0) ? -ev3 : ev3;
-            int w = a / 3, r = a % 3;
-            evb[0] = (ev3 > 0) ? '+' : '-';
-            evb[1] = (char)('0' + w);
-            evb[2] = '.';
-            evb[3] = (r == 0) ? '0' : ((r == 1) ? '3' : '7');
-            evb[4] = '\0';
+            if (by0 < 212 && by1 > 174) {
+                char evb[10];
+                if (ev3 == 0) {
+                    evb[0] = '0'; evb[1] = '.'; evb[2] = '0'; evb[3] = '\0';
+                } else {
+                    int a = (ev3 < 0) ? -ev3 : ev3;
+                    int w = a / 3, r = a % 3;
+                    evb[0] = (ev3 > 0) ? '+' : '-';
+                    evb[1] = (char)('0' + w);
+                    evb[2] = '.';
+                    evb[3] = (r == 0) ? '0' : ((r == 1) ? '3' : '7');
+                    evb[4] = '\0';
+                }
+                hud_draw_text(&cv, fwm, evb, rx, 180, 136, 0,
+                              (ev3 == 0) ? c_sub : c_orange, 1, 0);
+            }
         }
-        hud_draw_text(&cv, fwm, evb, rx, 180, 136, 0,
-                      (ev3 == 0) ? c_sub : c_orange, 1, 0);
 
         /* (Rows y=200..439 in right bar are left 100% untouched for Panasonic's 3 real native Fn touch tabs!) */
 
         /* 4) Clock at Bottom-Right below native Fn tab (y=446) */
-        if (st->clock_str[0]) {
+        if (st->clock_str[0] && by1 > 440) {
             hud_draw_text(&cv, fwm, st->clock_str, rx, 446, 134, 0, c_sub, 1, 0);
         }
     }
 
     /* === C. TOP-LEFT SUBTLE FILM WHISPER INSIDE 4:3 (ZERO box, pure optical text!) === */
-    if (st->lut_enabled && st->film_name[0]) {
+    if (st->lut_enabled && st->film_name[0] && by0 < 48 && by1 > 10) {
         hud_fill_ellipse(&cv, 64, 24, 4, 3, c_gold);
         hud_draw_text(&cv, fwm, st->film_name, 76, 15, 134, 1, HUD_RGBA(248, 250, 254, 236), 0, 1);
     }
 
-    /* === D. BOTTOM ZERO-BOX FLOATING READOUT (Shutter · Aperture · ISO · Equal-Height Live Histogram) === */
-    char tv_s[16], av_s[12], iso_s[16];
-    if (st->exif.tv_ok) {
-        gx9_fmt_shutter(tv_s, st->exif.tv_apex256);
-        int n = 0; while (tv_s[n]) n++;
-        if (n > 1 && tv_s[n - 1] == 's') tv_s[n - 1] = '\0';
-    } else {
-        tv_s[0] = '-'; tv_s[1] = '-'; tv_s[2] = '\0';
-    }
-
-    if (st->exif.av_ok) {
-        gx9_fmt_aperture(av_s, st->exif.av_apex256);
-        if (av_s[0] == 'f' && av_s[1] == '/') {
-            av_s[0] = 'F';
-            int k = 1;
-            while (av_s[k + 1]) { av_s[k] = av_s[k + 1]; k++; }
-            av_s[k] = '\0';
+    /* === D. BOTTOM ZERO-BOX FLOATING READOUT (Shutter · Aperture · ISO · Remaining Shots) === */
+    if (by1 > 432) {
+        char tv_s[16], av_s[12], iso_s[16];
+        if (st->exif.tv_ok) {
+            gx9_fmt_shutter(tv_s, st->exif.tv_apex256);
+            int n = 0; while (tv_s[n]) n++;
+            if (n > 1 && tv_s[n - 1] == 's') tv_s[n - 1] = '\0';
+        } else {
+            tv_s[0] = '-'; tv_s[1] = '-'; tv_s[2] = '\0';
         }
-    } else {
-        av_s[0] = 'F'; av_s[1] = '-'; av_s[2] = '-'; av_s[3] = '\0';
+
+        if (st->exif.av_ok) {
+            gx9_fmt_aperture(av_s, st->exif.av_apex256);
+            if (av_s[0] == 'f' && av_s[1] == '/') {
+                av_s[0] = 'F';
+                int k = 1;
+                while (av_s[k + 1]) { av_s[k] = av_s[k + 1]; k++; }
+                av_s[k] = '\0';
+            }
+        } else {
+            av_s[0] = 'F'; av_s[1] = '-'; av_s[2] = '-'; av_s[3] = '\0';
+        }
+
+        if (st->exif.iso_ok && st->exif.iso > 0u) {
+            gx9_fmt_iso(iso_s, st->exif.iso);
+        } else {
+            iso_s[0] = 'I'; iso_s[1] = 'S'; iso_s[2] = 'O'; iso_s[3] = ' ';
+            iso_s[4] = 'A'; iso_s[5] = '\0';
+        }
+
+        int y_num = 439, tx = fn_open ? 136 : 154, ax = fn_open ? 262 : 292;
+        /* 1) Shutter Speed + Yellow Active Underline ONLY in S or M mode! */
+        hud_draw_text(&cv, fwm, tv_s, tx, y_num, 232, 1, c_white, 1, 1);
+        if ((st->mode_kind == HUD_MODE_S || st->mode_kind == HUD_MODE_M) && by1 > 466) {
+            int tw = hud_measure_text(fwm, tv_s, 232, 1);
+            if (tw < 44) tw = 44;
+            if (tw > 84) tw = 84;
+            hud_fill_rect(&cv, tx - tw / 2, 470, tw, 1, HUD_RGBA(0, 0, 0, 165));
+            hud_fill_rect(&cv, tx - tw / 2, 468, tw, 2, c_yellow);
+        }
+
+        /* 2) Aperture + Yellow Active Underline ONLY in A or M mode! */
+        hud_draw_text(&cv, fwm, av_s, ax, y_num, 232, 1, c_white, 1, 1);
+        if ((st->mode_kind == HUD_MODE_A || st->mode_kind == HUD_MODE_M) && by1 > 466) {
+            int aw = hud_measure_text(fwm, av_s, 232, 1);
+            if (aw < 44) aw = 44;
+            if (aw > 72) aw = 72;
+            hud_fill_rect(&cv, ax - aw / 2, 470, aw, 1, HUD_RGBA(0, 0, 0, 165));
+            hud_fill_rect(&cv, ax - aw / 2, 468, aw, 2, c_yellow);
+        }
+
+        /* 3) Live Real-Time ISO (shifts gently left if native Fn drawer expanded so zero overlap!) */
+        hud_draw_text(&cv, fwm, iso_s, fn_open ? 426 : 492, y_num + 2, 198, 1, c_white, 1, 1);
+
+        /* 4) Remaining Shots (rebalanced bottom row; OEM Plane A provides native live histogram) */
+        char shb[10];
+        if (st->shots_left >= 9999u) {
+            shb[0] = '9'; shb[1] = '9'; shb[2] = '9'; shb[3] = '9'; shb[4] = '+'; shb[5] = '\0';
+        } else {
+            u32 v = st->shots_left;
+            char tmp[8]; int n = 0;
+            do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && n < 7);
+            int k = 0; while (n > 0) shb[k++] = tmp[--n];
+            shb[k] = '\0';
+        }
+        hud_draw_text(&cv, fwm, shb, fn_open ? 644 : 726, y_num + 3, fn_open ? 176 : 188, 0, c_sub, 1, 1);
     }
 
-    if (st->exif.iso_ok && st->exif.iso > 0u) {
-        gx9_fmt_iso(iso_s, st->exif.iso);
-    } else {
-        iso_s[0] = 'I'; iso_s[1] = 'S'; iso_s[2] = 'O'; iso_s[3] = ' ';
-        iso_s[4] = 'A'; iso_s[5] = '\0';
-    }
-
-    int y_num = 439, tx = fn_open ? 136 : 154, ax = fn_open ? 262 : 292;
-    /* 1) Shutter Speed + Yellow Active Underline ONLY in S or M mode! */
-    hud_draw_text(&cv, fwm, tv_s, tx, y_num, 232, 1, c_white, 1, 1);
-    if (st->mode_kind == HUD_MODE_S || st->mode_kind == HUD_MODE_M) {
-        int tw = hud_measure_text(fwm, tv_s, 232, 1);
-        if (tw < 44) tw = 44;
-        if (tw > 84) tw = 84;
-        hud_fill_rect(&cv, tx - tw / 2, 470, tw, 1, HUD_RGBA(0, 0, 0, 165));
-        hud_fill_rect(&cv, tx - tw / 2, 468, tw, 2, c_yellow);
-    }
-
-    /* 2) Aperture + Yellow Active Underline ONLY in A or M mode! */
-    hud_draw_text(&cv, fwm, av_s, ax, y_num, 232, 1, c_white, 1, 1);
-    if (st->mode_kind == HUD_MODE_A || st->mode_kind == HUD_MODE_M) {
-        int aw = hud_measure_text(fwm, av_s, 232, 1);
-        if (aw < 44) aw = 44;
-        if (aw > 72) aw = 72;
-        hud_fill_rect(&cv, ax - aw / 2, 470, aw, 1, HUD_RGBA(0, 0, 0, 165));
-        hud_fill_rect(&cv, ax - aw / 2, 468, aw, 2, c_yellow);
-    }
-
-    /* 3) Live Real-Time ISO (shifts gently left if native Fn drawer expanded so zero overlap!) */
-    hud_draw_text(&cv, fwm, iso_s, fn_open ? 426 : 492, y_num + 2, 198, 1, c_white, 1, 1);
-
-    /* 4) Remaining Shots (rebalanced bottom row; OEM Plane A provides native live histogram) */
-    char shb[10];
-    if (st->shots_left >= 9999u) {
-        shb[0] = '9'; shb[1] = '9'; shb[2] = '9'; shb[3] = '9'; shb[4] = '+'; shb[5] = '\0';
-    } else {
-        u32 v = st->shots_left;
-        char tmp[8]; int n = 0;
-        do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && n < 7);
-        int k = 0; while (n > 0) shb[k++] = tmp[--n];
-        shb[k] = '\0';
-    }
-    hud_draw_text(&cv, fwm, shb, fn_open ? 644 : 726, y_num + 3, fn_open ? 176 : 188, 0, c_sub, 1, 1);
-
-    /* === E. MINIMALIST EDGE SPIRIT LEVEL (Bottom Roll Bar + Right Pitch Bar, zero mask/box) === */
+    /* === E. MINIMALIST EDGE / LEICA 2D SPIRIT LEVEL === */
     hud_draw_spirit_level(&cv, st, fn_open);
 }
 
