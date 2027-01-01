@@ -572,7 +572,27 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
 
         u8 *oy_in = oy + pad_x;
         u32 sx_q16 = src_xo << 16;
-        for (u32 i = 0u; i < safe_iw; i++) {
+        u32 i = 0u;
+        while (i < safe_iw && (((unsigned long)(oy_in + i)) & 3u) != 0u) {
+            u32 sx = sx_q16 >> 16;
+            int fx = (int)((sx_q16 >> 8) & 255u);
+            int y0 = (int)src_y[sx];
+            int y1 = (int)src_y[sx + 1u];
+            oy_in[i++] = (u8)(y0 + (((y1 - y0) * fx + 128) >> 8));
+            sx_q16 += x_step_q16;
+        }
+        for (; i + 4u <= safe_iw; i += 4u) {
+            u32 s0 = sx_q16 >> 16; int f0 = (int)((sx_q16 >> 8) & 255u); sx_q16 += x_step_q16;
+            u32 s1 = sx_q16 >> 16; int f1 = (int)((sx_q16 >> 8) & 255u); sx_q16 += x_step_q16;
+            u32 s2 = sx_q16 >> 16; int f2 = (int)((sx_q16 >> 8) & 255u); sx_q16 += x_step_q16;
+            u32 s3 = sx_q16 >> 16; int f3 = (int)((sx_q16 >> 8) & 255u); sx_q16 += x_step_q16;
+            int a0 = (int)src_y[s0], p0 = a0 + ((((int)src_y[s0 + 1u] - a0) * f0 + 128) >> 8);
+            int a1 = (int)src_y[s1], p1 = a1 + ((((int)src_y[s1 + 1u] - a1) * f1 + 128) >> 8);
+            int a2 = (int)src_y[s2], p2 = a2 + ((((int)src_y[s2 + 1u] - a2) * f2 + 128) >> 8);
+            int a3 = (int)src_y[s3], p3 = a3 + ((((int)src_y[s3 + 1u] - a3) * f3 + 128) >> 8);
+            *(u32 *)(oy_in + i) = (u32)(u8)p0 | ((u32)(u8)p1 << 8) | ((u32)(u8)p2 << 16) | ((u32)(u8)p3 << 24);
+        }
+        for (; i < safe_iw; i++) {
             u32 sx = sx_q16 >> 16;
             int fx = (int)((sx_q16 >> 8) & 255u);
             int y0 = (int)src_y[sx];
@@ -580,7 +600,7 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
             oy_in[i] = (u8)(y0 + (((y1 - y0) * fx + 128) >> 8));
             sx_q16 += x_step_q16;
         }
-        for (u32 i = safe_iw; i < iw; i++) {
+        for (i = safe_iw; i < iw; i++) {
             u32 sx = sx_q16 >> 16;
             if (sx > w_lim) sx = w_lim;
             oy_in[i] = src_y[sx];
@@ -599,16 +619,25 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
             const u8 *src_c = src_c_buf + scy * src_stride;
             u8 *oc_in = oc + pad_x;
             u32 cx_q16 = src_xo << 16;
-            for (u32 i = 0u; i < safe_cw; i += 2u) {
-                u32 sp = ((cx_q16 >> 16) & ~1u);
-                oc_in[i]      = src_c[sp];
-                oc_in[i + 1u] = src_c[sp + 1u];
-                cx_q16 += cstep;
+            u32 ci = 0u;
+            if ((((unsigned long)src_c | (unsigned long)oc_in) & 1u) == 0u) {
+                for (; ci < safe_cw; ci += 2u) {
+                    u32 sp = (cx_q16 >> 16) & ~1u;
+                    *(u16 *)(oc_in + ci) = *(const u16 *)(src_c + sp);
+                    cx_q16 += cstep;
+                }
+            } else {
+                for (; ci < safe_cw; ci += 2u) {
+                    u32 sp = (cx_q16 >> 16) & ~1u;
+                    oc_in[ci]      = src_c[sp];
+                    oc_in[ci + 1u] = src_c[sp + 1u];
+                    cx_q16 += cstep;
+                }
             }
             u32 iw_even = iw & ~1u;
-            for (u32 i = safe_cw; i < iw_even; i += 2u) {
-                oc_in[i]      = src_c[max_pair];
-                oc_in[i + 1u] = src_c[max_pair + 1u];
+            for (ci = safe_cw; ci < iw_even; ci += 2u) {
+                oc_in[ci]      = src_c[max_pair];
+                oc_in[ci + 1u] = src_c[max_pair + 1u];
             }
         }
     }
@@ -616,6 +645,41 @@ int gx9_post_render_gallery_band(const u8 *src_y_buf, const u8 *src_c_buf, u32 s
 }
 
 /* ---- 2. Rich Optical Radial Vignette + Cool Gray-Cyan Edge (Zero-FPU, Chroma Rolloff!) ---- */
+static void vig_apply_run(u8 *p, u8 *pc, u32 x, u32 x_end, u32 w_even,
+                          u32 g, u32 cg, int dcb, int dcr)
+{
+    if (g != 256u) {
+        for (u32 xx = x; xx < x_end; xx++) {
+            u32 v = ((u32)p[xx] * g + 128u) >> 8;
+            p[xx] = (u8)((v > 255u) ? 255u : v);
+        }
+    }
+    if (pc && (cg != 256u || dcb != 0 || dcr != 0)) {
+        u32 cx0 = (x + 1u) & ~1u;
+        u32 cxe = (x_end < w_even) ? x_end : w_even;
+        for (u32 xx = cx0; xx < cxe; xx += 2u) {
+            int cb = (int)(i8)pc[xx];
+            int cr = (int)(i8)pc[xx + 1u];
+            if (cg != 256u) {
+                cb = (cb * (int)cg) >> 8;
+                cr = (cr * (int)cg) >> 8;
+            }
+            if (dcb != 0 || dcr != 0) {
+                int lum = (int)p[xx];
+                int db = dcb, dr = dcr;
+                if (lum < 16) {
+                    db = (db * lum) >> 4;
+                    dr = (dr * lum) >> 4;
+                }
+                cb += db;
+                cr += dr;
+            }
+            pc[xx]      = (u8)clamp_i8(cb);
+            pc[xx + 1u] = (u8)clamp_i8(cr);
+        }
+    }
+}
+
 void gx9_post_apply_vignette_ex_yuv(u8 *dy, u8 *dc, u32 fmt, u32 w, u32 h, u32 stride,
                                      u32 band_y, u32 full_h, int vig, int cool_edge)
 {
@@ -664,6 +728,24 @@ void gx9_post_apply_vignette_ex_yuv(u8 *dy, u8 *dc, u32 fmt, u32 w, u32 h, u32 s
     u32 inv_x_q16 = (128u << 16) / (w >> 1);
     u32 inv_y_q16 = (128u << 16) / (full_h >> 1);
 
+    /* Find exact first active r2 where luma or chroma changes (allows skipping the entire flat center!) */
+    u32 min_r2_active = 256u;
+    for (u32 i = 0u; i < 256u; i++) {
+        if ((vig != 0 && gain_lut[i] != 256u) ||
+            ((vig < 0 || cool_edge > 0) && (cgain_lut[i] != 256u || cb_off_lut[i] != 0 || cr_off_lut[i] != 0))) {
+            min_r2_active = i;
+            break;
+        }
+    }
+    if (min_r2_active >= 256u) return;
+
+    u32 w_even = w & ~1u;
+    int do_c_any = (dc != 0 && (vig < 0 || cool_edge > 0));
+
+    /* Two active wings: [0 .. skip_l) and [skip_r .. w_even).
+     * KEY INSIGHT: nx = (|x - cx| * inv_x_q16) >> 16 is constant for ~20 consecutive pixels on 20MP!
+     * Stepping in constant-nx runs computes r2 and looks up gain_lut/cgain_lut/cb_off/cr_off ONCE per
+     * ~20px run instead of per pixel, with ZERO extra stack/BSS and 100% bit-exact parity! */
     for (u32 row = 0u; row < h; row++) {
         u32 ay = band_y + row;
         int dy_c = (int)ay - cy;
@@ -672,55 +754,81 @@ void gx9_post_apply_vignette_ex_yuv(u8 *dy, u8 *dc, u32 fmt, u32 w, u32 h, u32 s
         if (ny > 140u) ny = 140u;
         u32 ny2 = (ny * ny) >> 7;
 
-        u8 *p = dy + row * stride;
-        if (vig != 0) {
-            for (u32 x = 0u; x < w; x++) {
-                int dx_c = (int)x - cx;
-                if (dx_c < 0) dx_c = -dx_c;
-                u32 nx = ((u32)dx_c * inv_x_q16) >> 16;
-                if (nx > 140u) nx = 140u;
+        /* Conservative inactive center interval [skip_l, skip_r) strictly inside dead zone */
+        u32 skip_l = (u32)cx, skip_r = (u32)cx;
+        if (ny2 < min_r2_active) {
+            u32 rem_r2 = min_r2_active - ny2;
+            u32 nx_lim = 0u;
+            while (nx_lim < 140u && (((nx_lim + 1u) * (nx_lim + 1u)) >> 7) < rem_r2) nx_lim++;
+            u32 dx_lim = (((nx_lim + 1u) << 16) - 1u) / inv_x_q16;
+            if (dx_lim > (u32)cx) dx_lim = (u32)cx;
+            skip_l = ((u32)cx - dx_lim + 1u) & ~1u;
+            skip_r = ((u32)cx + dx_lim) & ~1u;
+            if (skip_r < skip_l) skip_r = skip_l;
+            if (skip_r > w_even) skip_r = w_even;
+        }
+
+        u8 *p  = dy + row * stride;
+        int do_c = (do_c_any && (fmt == 0u || ((row & 1u) == 0u)));
+        u8 *pc = do_c ? (dc + ((fmt == 0u) ? row : (row >> 1)) * stride) : (u8 *)0;
+
+        /* Left wing [0 .. skip_l): dx_c = cx - x decreases by 1 per pixel */
+        if (skip_l > 0u) {
+            u32 x = 0u;
+            u32 nx_q = (u32)cx * inv_x_q16;
+            while (x < skip_l) {
+                u32 nx = nx_q >> 16;
+                u32 rem_in_run;
+                if (nx >= 140u) {
+                    nx = 140u;
+                    /* Stay clamped at 140 until nx_q < (140 << 16) */
+                    u32 thresh = 140u << 16;
+                    rem_in_run = (nx_q >= thresh) ? (((nx_q - thresh) / inv_x_q16) + 1u) : 1u;
+                } else {
+                    rem_in_run = ((nx_q & 0xffffu) / inv_x_q16) + 1u;
+                }
+                u32 x_end = x + rem_in_run;
+                if (x_end > skip_l) x_end = skip_l;
+                nx_q -= (x_end - x) * inv_x_q16;
+
                 u32 r2 = ((nx * nx) >> 7) + ny2;
                 if (r2 > 255u) r2 = 255u;
-                u32 g = gain_lut[r2];
-                if (g != 256u) {
-                    int v = ((int)p[x] * (int)g + 128) >> 8;
-                    p[x] = (u8)(v > 255 ? 255 : v);
-                }
+                vig_apply_run(p, pc, x, x_end, w_even,
+                              (vig != 0) ? gain_lut[r2] : 256u,
+                              pc ? cgain_lut[r2] : 256u,
+                              pc ? (int)cb_off_lut[r2] : 0,
+                              pc ? (int)cr_off_lut[r2] : 0);
+                x = x_end;
             }
         }
 
-        if (dc && (vig < 0 || cool_edge > 0) && (fmt == 0u || ((row & 1u) == 0u))) {
-            u8 *pc = dc + ((fmt == 0u) ? row : (row >> 1)) * stride;
-            u32 w_even = w & ~1u;
-            for (u32 x = 0u; x < w_even; x += 2u) {
-                int dx_c = (int)x - cx;
-                if (dx_c < 0) dx_c = -dx_c;
-                u32 nx = ((u32)dx_c * inv_x_q16) >> 16;
-                if (nx > 140u) nx = 140u;
+        /* Right wing [skip_r .. w): dx_c = x - cx increases by 1 per pixel */
+        if (skip_r < w) {
+            u32 x = skip_r;
+            u32 nx_q = (x - (u32)cx) * inv_x_q16;
+            while (x < w) {
+                u32 nx = nx_q >> 16;
+                u32 x_end;
+                if (nx >= 140u) {
+                    nx = 140u;
+                    x_end = w;
+                } else {
+                    u32 rem_q = 0x10000u - (nx_q & 0xffffu);
+                    u32 rem_in_run = (rem_q + inv_x_q16 - 1u) / inv_x_q16;
+                    if (rem_in_run == 0u) rem_in_run = 1u;
+                    x_end = x + rem_in_run;
+                    if (x_end > w) x_end = w;
+                    nx_q += (x_end - x) * inv_x_q16;
+                }
+
                 u32 r2 = ((nx * nx) >> 7) + ny2;
                 if (r2 > 255u) r2 = 255u;
-                u32 cg = cgain_lut[r2];
-                int dcb = (int)cb_off_lut[r2];
-                int dcr = (int)cr_off_lut[r2];
-                if (cg != 256u || dcb != 0 || dcr != 0) {
-                    int cb = (int)(i8)pc[x];
-                    int cr = (int)(i8)pc[x + 1u];
-                    if (cg != 256u) {
-                        cb = (cb * (int)cg) >> 8;
-                        cr = (cr * (int)cg) >> 8;
-                    }
-                    if (dcb != 0 || dcr != 0) {
-                        int lum = (int)p[x];
-                        if (lum < 16) {
-                            dcb = (dcb * lum) >> 4;
-                            dcr = (dcr * lum) >> 4;
-                        }
-                        cb += dcb;
-                        cr += dcr;
-                    }
-                    pc[x]      = (u8)clamp_i8(cb);
-                    pc[x + 1u] = (u8)clamp_i8(cr);
-                }
+                vig_apply_run(p, pc, x, x_end, w_even,
+                              (vig != 0) ? gain_lut[r2] : 256u,
+                              pc ? cgain_lut[r2] : 256u,
+                              pc ? (int)cb_off_lut[r2] : 0,
+                              pc ? (int)cr_off_lut[r2] : 0);
+                x = x_end;
             }
         }
     }
@@ -812,7 +920,11 @@ static void hal_composite_strip(u8 *dy, u8 *dc, u32 fmt, u32 w, u32 stride,
         u32 gx1 = (gx + 1u < gw) ? (gx + 1u) : gx;
         int h00 = (int)top[gx], h10 = (int)top[gx1];
         int h01 = (int)bot[gx], h11 = (int)bot[gx1];
-        if ((h00 | h10 | h01 | h11) == 0) continue;
+        int hmax = h00;
+        if (h10 > hmax) hmax = h10;
+        if (h01 > hmax) hmax = h01;
+        if (h11 > hmax) hmax = h11;
+        if (((hmax * g_lvl) >> 8) < 2) continue;
 
         u32 x0 = gx << sh;
         u32 x1 = x0 + cell;
@@ -822,29 +934,60 @@ static void hal_composite_strip(u8 *dy, u8 *dc, u32 fmt, u32 w, u32 stride,
             int ify = (int)cell - fy;
             int hl_l = (h00 * ify + h01 * fy) >> sh;
             int hl_r = (h10 * ify + h11 * fy) >> sh;
+            int rmax = (hl_l > hl_r) ? hl_l : hl_r;
+            if (((rmax * g_lvl) >> 8) < 2) continue;
+
             u8 *ry = dy + py * stride;
             u8 *rc = (dc && (fmt == 0u || (py & 1u) == 0u))
                      ? (dc + ((fmt == 0u) ? py : (py >> 1)) * stride) : (u8 *)0;
-            for (u32 px = x0; px < x1; px++) {
-                int fx = (int)(px & mask);
-                int hv = (hl_l * ((int)cell - fx) + hl_r * fx) >> sh;
-                int hl = (hv * g_lvl) >> 8;
-                if (hl < 2) continue;
+            int acc  = hl_l << sh;
+            int step = hl_r - hl_l;
 
-                int yv = (int)ry[px];
-                int wy = (yv < 236) ? 256 : ((255 - yv) * 13);
-                int dyv = (hl * 110 * wy) >> 16;
-                int ny = yv + dyv;
-                ry[px] = (u8)((ny > 255) ? 255 : ny);
-
-                if (rc && (px & 1u) == 0u && px + 1u < w) {
-                    int wc = (yv < 228) ? 256 : ((255 - yv) * 9);
-                    int dcb = -((hl * 64 * wc) >> 16);
-                    int dcr =  ((hl * 120 * wc) >> 16);
-                    int cb = (int)(i8)rc[px] + dcb;
-                    int cr = (int)(i8)rc[px + 1u] + dcr;
-                    rc[px]      = (u8)clamp_i8(cb);
-                    rc[px + 1u] = (u8)clamp_i8(cr);
+            if (rc) {
+                u32 x1_even = x1 & ~1u;
+                for (u32 px = x0; px < x1_even; px += 2u) {
+                    int hv0 = acc >> sh; acc += step;
+                    int hv1 = acc >> sh; acc += step;
+                    int hl0 = (hv0 * g_lvl) >> 8;
+                    if (hl0 >= 2) {
+                        int yv = (int)ry[px];
+                        int wy = (yv < 236) ? 256 : ((255 - yv) * 13);
+                        int ny = yv + ((hl0 * 110 * wy) >> 16);
+                        ry[px] = (u8)((ny > 255) ? 255 : ny);
+                        int wc = (yv < 228) ? 256 : ((255 - yv) * 9);
+                        int cb = (int)(i8)rc[px] - ((hl0 * 64 * wc) >> 16);
+                        int cr = (int)(i8)rc[px + 1u] + ((hl0 * 120 * wc) >> 16);
+                        rc[px]      = (u8)clamp_i8(cb);
+                        rc[px + 1u] = (u8)clamp_i8(cr);
+                    }
+                    int hl1 = (hv1 * g_lvl) >> 8;
+                    if (hl1 >= 2) {
+                        int yv = (int)ry[px + 1u];
+                        int wy = (yv < 236) ? 256 : ((255 - yv) * 13);
+                        int ny = yv + ((hl1 * 110 * wy) >> 16);
+                        ry[px + 1u] = (u8)((ny > 255) ? 255 : ny);
+                    }
+                }
+                if (x1_even < x1) {
+                    int hv = acc >> sh;
+                    int hl = (hv * g_lvl) >> 8;
+                    if (hl >= 2) {
+                        int yv = (int)ry[x1_even];
+                        int wy = (yv < 236) ? 256 : ((255 - yv) * 13);
+                        int ny = yv + ((hl * 110 * wy) >> 16);
+                        ry[x1_even] = (u8)((ny > 255) ? 255 : ny);
+                    }
+                }
+            } else {
+                for (u32 px = x0; px < x1; px++) {
+                    int hv = acc >> sh;
+                    acc += step;
+                    int hl = (hv * g_lvl) >> 8;
+                    if (hl < 2) continue;
+                    int yv = (int)ry[px];
+                    int wy = (yv < 236) ? 256 : ((255 - yv) * 13);
+                    int ny = yv + ((hl * 110 * wy) >> 16);
+                    ry[px] = (u8)((ny > 255) ? 255 : ny);
                 }
             }
         }

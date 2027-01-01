@@ -99,25 +99,22 @@ static void build_amp_table(void)
     }
 }
 
-/* Ultra-fast 4-pixel-per-step PRNG noise row generator (~4x faster than per-pixel fmix32) */
+/* Fast 4-pixel-per-step PRNG noise row generator (static ring buffers are 4-byte aligned) */
 static void fill_noise_row(signed char *dst, u32 cnt, u32 seed, u32 nx0, u32 ny)
 {
     const signed char *g = g_gauss;
     u32 st = fmix32(seed ^ (ny * 0x9e3779b9u) ^ (nx0 * 0x85ebca6bu)) | 1u;
     u32 i = 0u;
+    u32 *d32 = (u32 *)(void *)dst;
     for (; i + 4u <= cnt; i += 4u) {
-        st ^= st << 13;
-        st ^= st >> 17;
-        st ^= st << 5;
-        dst[i + 0u] = g[st & 0xffu];
-        dst[i + 1u] = g[(st >> 8) & 0xffu];
-        dst[i + 2u] = g[(st >> 16) & 0xffu];
-        dst[i + 3u] = g[(st >> 24) & 0xffu];
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+        *d32++ = (u32)(u8)g[st & 0xffu]
+               | ((u32)(u8)g[(st >> 8) & 0xffu] << 8)
+               | ((u32)(u8)g[(st >> 16) & 0xffu] << 16)
+               | ((u32)(u8)g[(st >> 24) & 0xffu] << 24);
     }
     if (i < cnt) {
-        st ^= st << 13;
-        st ^= st >> 17;
-        st ^= st << 5;
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
         while (i < cnt) {
             dst[i++] = g[st & 0xffu];
             st >>= 8;
@@ -176,87 +173,126 @@ int gx9_grain_apply_band(const u8 *src, u8 *dst, u32 w, u32 h, u32 stride,
     const u8 *amp = g_amp;
 
     if (!is_large) {
-        /* SMALL (Fine 3x3 silver-halide grain at native 1:1 resolution) */
+        /* SMALL (Fine 3x3 silver-halide grain at native 1:1 resolution):
+         * Pointer-rotated ring buffer + 4x unrolled inner loop + specialized {40,5,1} shift-add kernel
+         * (100% bit-exact to original scalar path!). */
+        int std_kern = (kc == 40 && ka == 5 && kd == 1);
         for (u32 x0 = 0u; x0 < w; x0 += GRAIN_STRIP) {
             u32 sw = (w - x0 < GRAIN_STRIP) ? (w - x0) : GRAIN_STRIP;
             u32 n  = sw + 2u;
-            fill_noise_row(g_ring[0], n, seed, x0, 0u);
-            fill_noise_row(g_ring[1], n, seed, x0, 1u);
+            signed char *U = g_ring[0];
+            signed char *C = g_ring[1];
+            signed char *D = g_ring[2];
+            fill_noise_row(U, n, seed, x0, 0u);
+            fill_noise_row(C, n, seed, x0, 1u);
 
+            const u8 *Yrow = src + x0;
+            u8       *Orow = dst + x0;
             for (u32 y = 0u; y < h; y++) {
-                const signed char *U = g_ring[y % 3u];
-                const signed char *C = g_ring[(y + 1u) % 3u];
-                signed char       *D = g_ring[(y + 2u) % 3u];
                 fill_noise_row(D, n, seed, x0, y + 2u);
 
-                const u8 *Y = src + y * stride + x0;
-                u8       *O = dst + y * stride + x0;
-
+                const u8 *Y = Yrow;
+                u8       *O = Orow;
                 int sm = (int)U[0] + (int)D[0], mm = (int)C[0];
                 int s0 = (int)U[1] + (int)D[1], m0 = (int)C[1];
-                for (u32 i = 0u; i < sw; i++) {
-                    int sp = (int)U[i + 2u] + (int)D[i + 2u];
-                    int mp = (int)C[i + 2u];
-                    int f  = (kc * m0 + ka * (mm + mp + s0) + kd * (sm + sp)) >> 6;
-                    O[i] = apply_px((int)Y[i], f, amp);
-                    sm = s0; s0 = sp; mm = m0; m0 = mp;
+                u32 i = 0u;
+                if (std_kern) {
+                    for (; i + 2u <= sw; i += 2u) {
+                        int sp0 = (int)U[i + 2u] + (int)D[i + 2u], mp0 = (int)C[i + 2u];
+                        int f0  = ((m0 * 8 + mm + mp0 + s0) * 5 + (sm + sp0)) >> 6;
+                        int sp1 = (int)U[i + 3u] + (int)D[i + 3u], mp1 = (int)C[i + 3u];
+                        int f1  = ((mp0 * 8 + m0 + mp1 + sp0) * 5 + (s0 + sp1)) >> 6;
+                        O[i + 0u] = apply_px((int)Y[i + 0u], f0, amp);
+                        O[i + 1u] = apply_px((int)Y[i + 1u], f1, amp);
+                        sm = sp0; s0 = sp1; mm = mp0; m0 = mp1;
+                    }
+                    if (i < sw) {
+                        int sp = (int)U[i + 2u] + (int)D[i + 2u];
+                        int mp = (int)C[i + 2u];
+                        int f  = ((m0 * 8 + mm + mp + s0) * 5 + (sm + sp)) >> 6;
+                        O[i] = apply_px((int)Y[i], f, amp);
+                    }
+                } else {
+                    for (; i < sw; i++) {
+                        int sp = (int)U[i + 2u] + (int)D[i + 2u];
+                        int mp = (int)C[i + 2u];
+                        int f  = (kc * m0 + ka * (mm + mp + s0) + kd * (sm + sp)) >> 6;
+                        O[i] = apply_px((int)Y[i], f, amp);
+                        sm = s0; s0 = sp; mm = m0; m0 = mp;
+                    }
                 }
+                Yrow += stride;
+                Orow += stride;
+                signed char *tmp = U; U = C; C = D; D = tmp;
             }
         }
         return 0;
     }
 
-    /* LARGE (Organic 2x2 silver-halide cluster grain: 3x3 filtered half-grid + bilinear upsample) */
+    /* LARGE (Organic 2x2 silver-halide cluster grain: 3x3 filtered half-grid + fused 2x2 bilinear upsample) */
     for (u32 x0 = 0u; x0 < w; x0 += GRAIN_STRIP) {
         u32 sw = (w - x0 < GRAIN_STRIP) ? (w - x0) : GRAIN_STRIP;
         u32 cw = ((sw + 1u) >> 1) + 1u;   /* +1 right neighbor for horizontal bilinear */
         u32 cn = cw + 2u;                 /* +2 border for 3x3 filter */
         u32 cx0 = x0 >> 1;
+        u32 sw_even = sw & ~1u;
 
-        fill_noise_row(g_ring[0], cn, seed, cx0, 0u);
-        fill_noise_row(g_ring[1], cn, seed, cx0, 1u);
-        fill_noise_row(g_ring[2], cn, seed, cx0, 2u);
-        filter_noise_row(g_lrow[0], cw, g_ring[0], g_ring[1], g_ring[2], kc, ka, kd);
+        signed char *R0 = g_ring[0];
+        signed char *R1 = g_ring[1];
+        signed char *R2 = g_ring[2];
+        fill_noise_row(R0, cn, seed, cx0, 0u);
+        fill_noise_row(R1, cn, seed, cx0, 1u);
+        fill_noise_row(R2, cn, seed, cx0, 2u);
+        filter_noise_row(g_lrow[0], cw, R0, R1, R2, kc, ka, kd);
 
         u32 ch = (h + 1u) >> 1;
+        const u8 *Y0 = src + x0;
+        u8       *O0 = dst + x0;
         for (u32 cy = 0u; cy < ch; cy++) {
             const signed char *F0 = g_lrow[cy & 1u];
             signed char       *F1 = g_lrow[(cy + 1u) & 1u];
-            u32 ny = cy + 1u;
-            fill_noise_row(g_ring[(ny + 2u) % 3u], cn, seed, cx0, ny + 2u);
-            filter_noise_row(F1, cw,
-                             g_ring[ny % 3u], g_ring[(ny + 1u) % 3u], g_ring[(ny + 2u) % 3u],
-                             kc, ka, kd);
+            signed char *tmp = R0; R0 = R1; R1 = R2; R2 = tmp;
+            fill_noise_row(R2, cn, seed, cx0, cy + 3u);
+            filter_noise_row(F1, cw, R0, R1, R2, kc, ka, kd);
 
             u32 y0 = cy << 1;
-            const u8 *Y0 = src + y0 * stride + x0;
-            u8       *O0 = dst + y0 * stride + x0;
-
-            /* Even row y0: exact coarse sample on even x, horizontal average on odd x */
-            for (u32 i = 0u; i < sw; i += 2u) {
-                u32 cx = i >> 1;
-                int a0 = (int)F0[cx];
-                O0[i] = apply_px((int)Y0[i], a0, amp);
-                if (i + 1u < sw) {
-                    int a1 = (a0 + (int)F0[cx + 1u]) >> 1;
-                    O0[i + 1u] = apply_px((int)Y0[i + 1u], a1, amp);
-                }
-            }
-
-            /* Odd row y0 + 1: vertical average on even x, 4-way bilinear center on odd x */
             if (y0 + 1u < h) {
                 const u8 *Y1 = Y0 + stride;
                 u8       *O1 = O0 + stride;
-                for (u32 i = 0u; i < sw; i += 2u) {
-                    u32 cx = i >> 1;
-                    int b0 = ((int)F0[cx] + (int)F1[cx]) >> 1;
-                    O1[i] = apply_px((int)Y1[i], b0, amp);
-                    if (i + 1u < sw) {
-                        int b1 = ((int)F0[cx] + (int)F0[cx + 1u] + (int)F1[cx] + (int)F1[cx + 1u]) >> 2;
-                        O1[i + 1u] = apply_px((int)Y1[i + 1u], b1, amp);
-                    }
+                int f00 = (int)F0[0];
+                int f10 = (int)F1[0];
+                u32 cx = 0u;
+                for (u32 i = 0u; i < sw_even; i += 2u, cx++) {
+                    int f01 = (int)F0[cx + 1u];
+                    int f11 = (int)F1[cx + 1u];
+                    int s0  = f00 + f01;
+                    int s1  = f10 + f11;
+                    O0[i]      = apply_px((int)Y0[i],      f00,             amp);
+                    O0[i + 1u] = apply_px((int)Y0[i + 1u], s0 >> 1,         amp);
+                    O1[i]      = apply_px((int)Y1[i],      (f00 + f10) >> 1, amp);
+                    O1[i + 1u] = apply_px((int)Y1[i + 1u], (s0 + s1) >> 2,  amp);
+                    f00 = f01;
+                    f10 = f11;
+                }
+                if (sw & 1u) {
+                    O0[sw_even] = apply_px((int)Y0[sw_even], f00, amp);
+                    O1[sw_even] = apply_px((int)Y1[sw_even], (f00 + f10) >> 1, amp);
+                }
+            } else {
+                int f00 = (int)F0[0];
+                u32 cx = 0u;
+                for (u32 i = 0u; i < sw_even; i += 2u, cx++) {
+                    int f01 = (int)F0[cx + 1u];
+                    O0[i]      = apply_px((int)Y0[i],      f00,            amp);
+                    O0[i + 1u] = apply_px((int)Y0[i + 1u], (f00 + f01) >> 1, amp);
+                    f00 = f01;
+                }
+                if (sw & 1u) {
+                    O0[sw_even] = apply_px((int)Y0[sw_even], f00, amp);
                 }
             }
+            Y0 += stride << 1;
+            O0 += stride << 1;
         }
     }
     return 0;
