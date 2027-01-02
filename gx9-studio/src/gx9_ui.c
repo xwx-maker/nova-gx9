@@ -1135,7 +1135,7 @@ void gx9_ui_sync_list(gx9_ui_state_t *st, int top)
     switch (st->page) {
     case UI_PAGE_FINETUNE: sync_rows(&st->ft_row, &st->ft_scroll, 9, top); break;
     case UI_PAGE_ADJUST: sync_rows(&st->adj_row, &st->adj_scroll, 8, top); break;
-    case UI_PAGE_INTERFACE: sync_rows(&st->iface_row, &st->iface_scroll, 6, top); break;
+    case UI_PAGE_INTERFACE: st->iface_scroll = 0; if (st->iface_row >= UI_IFACE_ROWS) st->iface_row = 0; break;
     case UI_PAGE_WATERMARK: sync_rows(&st->wm_row, &st->wm_scroll, 8, top); break;
     case UI_PAGE_LUT_MGR: sync_rows(&st->lmgr_row, &st->lmgr_scroll, st->lmgr_count, top); break;
     case UI_PAGE_CAL: {
@@ -2200,19 +2200,16 @@ static void render_page_interface(cv_t *cv, const gx9_ui_state_t *st)
 
     /* Five visible settings, including the last row on focus. */
     int rx = LIST_X, rw = LIST_W, ry0 = 54, rh = LIST_H, gap = LIST_STEP-LIST_H;
-    static const char * const if_cn[6] = {
+    static const char * const if_cn[UI_IFACE_ROWS] = {
         "语言", "操作导航",
-        "HUD LUT 图标", "极简取景 HUD", "屏显校色", "进入动画"
+        "HUD LUT 图标", "极简取景 HUD", "屏显校色"
     };
-    static const char * const if_en[6] = {
+    static const char * const if_en[UI_IFACE_ROWS] = {
         "Language", "Nav Bar",
-        "HUD LUT Badge", "Minimal HUD", "LCD match", "Animation"
+        "HUD LUT Badge", "Minimal HUD", "LCD match"
     };
-    u32 top = list_top(st->iface_row, st->iface_scroll, 6);
-    fill_rrect(cv, 852, 54, 4, 380, 2, C_BORDER);
-    fill_rrect(cv, 852, 54+64*top, 4, 316, 2, cv->accent);
-    for (u32 vi = 0; vi < LIST_ROWS; vi++) {
-        u32 row = top + vi;
+    for (u32 vi = 0; vi < UI_IFACE_ROWS; vi++) {
+        u32 row = vi;
         int y = ry0 + (int)vi * (rh + gap);
         int foc = (st->iface_row == row);
         draw_card(cv, rx, y, rw, rh, foc);
@@ -2236,8 +2233,6 @@ static void render_page_interface(cv_t *cv, const gx9_ui_state_t *st)
         } else if (row == 4u) {
             draw_text_right(cv, f_sm, rx + rw - 18, y + (rh - font_lh(f_sm)) / 2,
                             "24 / sRGB  ▶", foc ? cv->accent : C_TXT_SUB);
-        } else {
-            draw_toggle(cv,rx+rw-(big?74:70),y+(rh-(big?28:26))/2,st->prefs.anim_on,cv->accent,big);
         }
     }
 
@@ -3334,7 +3329,6 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
         case UI_PAGE_FINETUNE: count = 9; break;
         case UI_PAGE_ADJUST: edge = 840; count = 8; break;
         case UI_PAGE_WATERMARK: edge = 838; count = 8; break;
-        case UI_PAGE_INTERFACE: count = 6; break;
         case UI_PAGE_LUT_MGR: count = st->lmgr_count; break;
         case UI_PAGE_CAL: if (!st->cal.zoom) { edge = 838; count = CAL_ITEM_COUNT; } break;
         }
@@ -3476,10 +3470,9 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
     }
 
     if (st->page == UI_PAGE_INTERFACE) {
-        u32 top = list_top(st->iface_row, st->iface_scroll, 6);
-        for (u32 vi = 0; vi < LIST_ROWS; vi++) {
+        for (u32 vi = 0; vi < UI_IFACE_ROWS; vi++) {
             int y = 54 + (int)vi * LIST_STEP;
-            if (in_rect(tx, ty, LIST_X, y, LIST_W, LIST_H)) { out->kind = UI_HIT_ROW; out->param = top+vi; return 1; }
+            if (in_rect(tx, ty, LIST_X, y, LIST_W, LIST_H)) { out->kind = UI_HIT_ROW; out->param = vi; return 1; }
         }
         return 0;
     }

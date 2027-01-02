@@ -41,7 +41,8 @@
 #define NOVAUI_MAGIC     0x4955564eu /* "NVUI" */
 #define NOVAUI_VER       4u
 #define NOVAUI_CAN_COUNT 13u
-#define NOVAUI_MAX_SZ    224256u     /* 216 KiB RAM ceiling for single-font 4-bit F2 NOVAUI.BIN v4 (frees >100 KiB RAM!) */
+#define NOVAUI_MAX_SZ    221184u  /* 220984 B, rounded up to a 512-byte sector */
+#define UI_IFACE_ROWS    5
 
 enum {
     UI_PAGE_HOME      = 0u,  /* 大主菜单 */
@@ -178,7 +179,7 @@ typedef struct {
     u8 ui_scale;   /* 0=标准, 1=放大, 2=超大 (default 1 = 放大!) */
     u8 nav_mode;
     u8 lv_badge_on;
-    u8 anim_on;
+    u8 reserved_anim; /* Preserve legacy GX9CFG layout. Ignored. */
     u8 touch_on;   /* 1 = enable touch interaction (when hardware touch hook ready) */
     u8 lang;       /* 0 = 简体中文, 1 = English (reuses old pad[0] -> 100% CFG binary compatible!) */
     u8 custom_hud_on; /* 0 = 原厂界面, 1 = 极简 3:2 哈苏风取景 HUD (reuses old pad -> 100% CFG binary compatible!) */

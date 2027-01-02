@@ -312,7 +312,7 @@ int main(int argc, char **argv)
     st.prefs.ui_scale    = UI_SCALE_XL; /* Preview NEW 超大 (XL 30pt!) */
     st.prefs.nav_mode    = UI_NAV_FULL;
     st.prefs.lv_badge_on = 1;
-    st.prefs.anim_on     = 1;
+    st.prefs.reserved_anim     = 1;
 
     st.wm.enabled = 1;
     st.wm.style   = WM_STYLE_WHITE_BAR;
@@ -435,10 +435,10 @@ int main(int argc, char **argv)
     st.page = UI_PAGE_INTERFACE;
     if (!gx9_ui_hit_test(&st, 450, 70, &hit) || hit.kind != UI_HIT_ROW || hit.param != 0u) { fprintf(stderr, "Touch FAIL: Display row 0 Language\n"); return 2; }
     if (!gx9_ui_hit_test(&st, 450, 54 + 3 * 78 + 20, &hit) || hit.kind != UI_HIT_ROW || hit.param != 3u) { fprintf(stderr, "Touch FAIL: Display row 3 Minimal HUD\n"); return 2; }
-    for(unsigned j=0;j<6;j++) {
+    for(unsigned j=0;j<UI_IFACE_ROWS;j++) {
         st.iface_row=j;
         gx9_ui_sync_list(&st,-1);
-        assert(gx9_ui_hit_test(&st,790,54+(j==5?4:j)*78+24,&hit) && hit.kind==UI_HIT_ROW && hit.param==j);
+        assert(gx9_ui_hit_test(&st,790,54+j*78+24,&hit) && hit.kind==UI_HIT_ROW && hit.param==j);
     }
     st.iface_row=0;
     st.page = UI_PAGE_PERSONAL;

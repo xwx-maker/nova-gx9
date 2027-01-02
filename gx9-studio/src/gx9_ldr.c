@@ -7,7 +7,7 @@
  *   - ZERO power-off blocking: never mutes GX9_KEY_DISPATCH_FN; only masks nav keys & dials
  *   - ZERO flicker & high performance on GX9 CPU:
  *       * Cached OSD + dcache_clean, 2-pixel sentinel check (<0.5 us idle in eglSwapBuffers!)
- *       * Dirty-rect partial redraws on slider edits + 5-frame vertical slide-in entry animation
+ *       * Dirty-rect partial redraws on slider edits
  *       * Shared 135 KiB scratch buffer (g_band_buf reused for .cube work & GX9CFG I/O -> ~70 KiB saved!)
  *   - Complete 8-page Chinese UI: Home, Film Shelf, Fine-Tune, Pro Adjust (Alpha=0 Live View cutout),
  *     8-Band HSL, Interface (Theme/Font/Nav/LV Badge/Anim), Direct-Out Watermark Editor, 6-item Tools
@@ -333,7 +333,7 @@ static gx9_strength_hold_t g_cal_lr_hold;
 static gx9_cal_photo_t     g_cal_photo;
 static u32            g_band_buf[UI_BAND_H][UI_SCR_W];        /*  55,296 B (54.0 KiB) */
 static u32            g_zero_row[UI_CLEAR_CHUNK];
-static u8             g_nvui_mem[NOVAUI_MAX_SZ];              /* 319,488 B (312 KiB) */
+static u8             g_nvui_mem[NOVAUI_MAX_SZ];              /* 216 KiB, including sector padding */
 
 _Static_assert(sizeof(g_band_buf) >= GX9_CUBE_WORK_SIZE, "g_band_buf too small for .cube work");
 _Static_assert(sizeof(g_band_buf) >= PEEK_W * 16u * 4u,  "g_band_buf too small for peek slice");
@@ -341,7 +341,6 @@ _Static_assert(sizeof(g_band_buf) >= CC_W * 16u * 4u,    "g_band_buf too small f
 _Static_assert(sizeof(g_band_buf) >= 16384u,             "g_band_buf too small for diag log");
 
 static volatile u32   g_ui_draw_lock;
-static volatile u32   g_ui_animating;
 static volatile u32   g_ui_force_repaint;
 
 /* 48-Point UNCACHED DRAM Full-Screen Sentinel Grid (8x6 — catches EVERY native AF box, level bar & EV popup!) */
@@ -559,8 +558,8 @@ static void init_default_prefs(void)
     g_prefs.ui_scale    = 2u; /* Locked to largest single 4-bit F2 font */
     g_prefs.nav_mode    = UI_NAV_FULL;
     g_prefs.lv_badge_on = 1u;
-    g_prefs.anim_on     = 1u;
     g_prefs.touch_on    = 1u;
+    g_prefs.reserved_anim = 0u;
     g_prefs.lang          = UI_LANG_CN;
     g_prefs.custom_hud_on = 0u;
 
@@ -946,7 +945,7 @@ int gx9_touch_after(int r, volatile void *t_ptr)
     /* A fresh press belongs to the current screen even if the previous release was lost. */
     if (mine && r && t->st == 1u) g_touch_fw_down = 0u;
 
-    /* While a release-snap animation is finishing, swallow stray touch packets cleanly */
+    /* While a gesture release is pending, swallow stray touch packets cleanly */
     if (!mine && g_drag.active == 2u) {
         if (r && (t->st == 2u || t->st == 0u)) g_touch_hold = 0u;
         return 0;
@@ -2657,77 +2656,16 @@ static void gx9_paint_ctrl_locked(u32 target_fb, u32 slide_x, u32 alpha_q8)
     }
 }
 
-static void gx9_play_ctrl_open_animation(void)
+static void gx9_open_panels(void)
 {
     gx9_get_disp_geom(&g_disp_cur);
-    if (!g_prefs.anim_on || !g_disp_cur.is_1to1 || gx9_st_ui_screen() != 0x1001) {
-        lock_scratch();
-        gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
-        gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
-        gx9_paint_ctrl_locked(0u, 0u, 256u);
-        unlock_scratch();
-        return;
-    }
-
-    g_sent_valid = 0u;
-    g_ui_animating = 1u;
     lock_scratch();
+    g_sent_valid = 0u;
     gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
     gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
+    if (g_ui.peek) gx9_paint_peek_locked(0u);
+    gx9_paint_ctrl_locked(0u, 0u, 256u);
     unlock_scratch();
-
-    for (u32 f = 0u; f < CC_ANIM_FRAMES; f++) {
-        u32 t0 = sys_ticks();
-        u32 sx = (u32)gx9_ctrl_slide_x[f];
-        u32 aq = (u32)gx9_ctrl_alpha_q8[f];
-        lock_scratch();
-        gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, CC_X, CC_Y, UI_SCR_W - CC_X, CC_H, g_zero_row);
-        gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, CC_X, CC_Y, UI_SCR_W - CC_X, CC_H, g_zero_row);
-        gx9_paint_ctrl_locked(0u, sx, aq);
-        unlock_scratch();
-        g_ldr.heartbeat = 0u;
-        while ((sys_ticks() - t0) < 16u) dly_tsk(2u);
-    }
-    g_ui_animating = 0u;
-}
-
-static void gx9_play_dual_open_animation(void)
-{
-    gx9_get_disp_geom(&g_disp_cur);
-    if (!g_prefs.anim_on || !g_disp_cur.is_1to1 || gx9_st_ui_screen() != 0x1001) {
-        lock_scratch();
-        gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
-        gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
-        gx9_paint_peek_anim_locked(0u, 0u, 256u);
-        gx9_paint_ctrl_locked(0u, 0u, 256u);
-        unlock_scratch();
-        return;
-    }
-
-    g_sent_valid = 0u;
-    g_ui_animating = 1u;
-    lock_scratch();
-    gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
-    gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
-    unlock_scratch();
-
-    for (u32 f = 0u; f < CC_ANIM_FRAMES; f++) {
-        u32 t0 = sys_ticks();
-        u32 sx = (u32)gx9_ctrl_slide_x[f];
-        u32 pl = ((PEEK_X + PEEK_W) * sx) >> 8;
-        u32 aq = (u32)gx9_ctrl_alpha_q8[f];
-        lock_scratch();
-        gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, 0u, PEEK_Y, PEEK_X + PEEK_W, PEEK_H, g_zero_row);
-        gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, 0u, PEEK_Y, PEEK_X + PEEK_W, PEEK_H, g_zero_row);
-        gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, CC_X, CC_Y, UI_SCR_W - CC_X, CC_H, g_zero_row);
-        gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, CC_X, CC_Y, UI_SCR_W - CC_X, CC_H, g_zero_row);
-        gx9_paint_peek_anim_locked(0u, pl, aq);
-        gx9_paint_ctrl_locked(0u, sx, aq);
-        unlock_scratch();
-        g_ldr.heartbeat = 0u;
-        while ((sys_ticks() - t0) < 16u) dly_tsk(2u);
-    }
-    g_ui_animating = 0u;
 }
 
 static void gx9_paint_top_shade_locked(u32 reveal_h, u32 prev_h)
@@ -2801,69 +2739,6 @@ static void gx9_paint_dirty(u32 dirty_mode)
     gx9_paint_dirty_target(dirty_mode, 0u);
 }
 
-/* Silky 12-step (~200ms, ~60fps) progressive upward curtain reveal (LCD 1:1; instant clean paint on EVF!) */
-static void gx9_play_open_animation(void)
-{
-    gx9_get_disp_geom(&g_disp_cur);
-    if (!g_prefs.anim_on || !g_disp_cur.is_1to1 || gx9_st_ui_screen() != 0x1001) {
-        if (!g_disp_cur.is_1to1) {
-            lock_scratch();
-            gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
-            gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, 0u, 0u, g_disp_cur.w, g_disp_cur.h, g_zero_row);
-            unlock_scratch();
-        }
-        gx9_paint_dirty(DIRTY_FULL);
-        return;
-    }
-    static const u16 reveal_y[12] = { 416, 354, 296, 242, 192, 146, 106, 72, 44, 22, 8, 0 };
-    static const u32 edge_cols[UI_THEME_COUNT] = {
-        0xf2c872ffu, 0xe8625cffu, 0x62ccd6ffu, 0xeef2f8ffu,
-        0x6cce94ffu, 0xf29c5cffu, 0x74acf2ffu, 0xea98bcffu
-    };
-    u32 edge_col = edge_cols[g_prefs.theme % UI_THEME_COUNT];
-    g_sent_valid = 0u;
-    g_ui_animating = 1u;
-
-    u32 prev_y = UI_SCR_H;
-    for (u32 f = 0u; f < 12u; f++) {
-        u32 t0 = sys_ticks();
-        u32 ry = reveal_y[f];
-        u32 rh = (prev_y > ry) ? (prev_y - ry) : 0u;
-        if (rh > 0u) {
-            lock_scratch();
-            u32 paint_h = (f > 0u && prev_y + 2u <= UI_SCR_H) ? (rh + 2u) : rh;
-            gx9_paint_rect_both_locked(0u, ry, UI_SCR_W, paint_h, 0);
-            if (f < 11u) {
-                for (u32 x = 0u; x < UI_SCR_W; x++) {
-                    g_band_buf[0][x] = edge_col;
-                    g_band_buf[1][x] = edge_col;
-                }
-                gx9_osd_blit_cached(GX9_OSD0, 0u, ry, UI_SCR_W, 2u, &g_band_buf[0][0], UI_SCR_W);
-                gx9_osd_blit_cached(GX9_OSD1, 0u, ry, UI_SCR_W, 2u, &g_band_buf[0][0], UI_SCR_W);
-            } else {
-                gx9_record_sentinels_locked(GX9_OSD0);
-            }
-            unlock_scratch();
-        }
-        prev_y = ry;
-        g_ldr.heartbeat = 0u;
-        if (f < 11u) {
-            u32 elapsed = sys_ticks() - t0;
-            u32 wait_ms = (elapsed < 16u) ? (16u - elapsed) : 2u;
-            dly_tsk(wait_ms);
-        }
-    }
-    g_ui_animating = 0u;
-    g_ui_force_repaint = 0u;
-    {
-        u32 front = (*(const volatile u32 *)GX9_VOU_DISP_GEOM) & ~0xf0000000u;
-        if (front != GX9_OSD0 && front != GX9_OSD1) front = GX9_OSD0;
-        if (!gx9_sentinels_clean_uc(front)) {
-            gx9_paint_dirty(DIRTY_FULL);
-        }
-    }
-}
-
 static void gx9_clear_fullscreen_both(void)
 {
     lock_scratch();
@@ -2918,7 +2793,7 @@ void gx9_hud_before(void)
         g_ldr.hud_presents++;
         return;
     }
-    if (g_ui_animating || (g_drag.active && g_drag.started)) return;
+    if (g_drag.active && g_drag.started) return;
     if (gx9_st_ui_screen() != 0x1001) return;
 
     /* Even in Stock HUD mode (custom_hud_on==0), run the <2us read-only Q.MENU & Fn-drawer detectors
@@ -3228,9 +3103,14 @@ static void gx9_load_ui_assets_from_sd(void)
     void *fp = fw_fopen(UI_PATH_SD, "r");
     if (!fp) return;
     g_ldr.heartbeat = 0u;
-    u32 nr = fw_fread(g_nvui_mem, NOVAUI_MAX_SZ, fp);
+    int size = fw_fsize(fp);
+    if (size <= 0 || (u32)size > sizeof(g_nvui_mem)) {
+        fw_fclose(fp);
+        return;
+    }
+    u32 nr = fw_fread(g_nvui_mem, (u32)size, fp);
     fw_fclose(fp);
-    if (gx9_ui_init_assets(g_nvui_mem, nr)) {
+    if (nr == (u32)size && gx9_ui_init_assets(g_nvui_mem, nr)) {
         g_ldr.ui_assets_ok = 1u;
         gx9_post_set_aa_font(gx9_ui_get_font_wm());    /* Bind Hasselblad-style Futura-Medium AA font! */
         gx9_post_set_m43_mask(gx9_ui_get_m43_mask());  /* Bind user's Micro Four Thirds 4-bar crest! */
@@ -5097,7 +4977,6 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
                 case 2u: g_prefs.lv_badge_on   ^= 1u; break;
                 case 3u: g_prefs.custom_hud_on ^= 1u; break;
                 case 4u: g_ui.page = UI_PAGE_CAL; *dirty_out = DIRTY_FULL; return 1;
-                case 5u: g_prefs.anim_on       ^= 1u; break;
             }
             g_cfg_dirty = 1u; g_cfg_wait_ticks = 0u;
             *dirty_out = DIRTY_FULL; return 1;
@@ -5207,7 +5086,6 @@ static int gx9_ldr_step(void)
         g_grain_armed = 0u;
         g_hud_native_modal = g_hud_qmenu_req = 0u;
         g_ui_draw_lock = 0u;
-        g_ui_animating = 0u;
         g_sent_valid   = 0u;
         if (g_ldr.open && !keep_shelf) {
             g_ldr.open = 0u;
@@ -5392,7 +5270,6 @@ static int gx9_ldr_step(void)
         u8  act  = g_drag.active;
         u8  zone = g_drag.zone;
         u32 prog = (u32)g_drag.prog;
-        u32 msp  = (u32)g_drag.max_span;
         u8  snap = g_drag.snap_open;
         g_drag.dirty = 0u;
 
@@ -5457,49 +5334,7 @@ static int gx9_ldr_step(void)
         }
 
         if (act == 2u) {
-            u32 target = snap ? msp : 0u;
-            u32 cur = (u32)g_drag_last_prog;
-            if (g_disp_cur.is_1to1 && g_prefs.anim_on) {
-                g_ui_animating = 1u;
-                for (u32 step = 0u; step < 14u && cur != target; step++) {
-                    if (g_ldr.raw_keys & GX9_K_SHUTTER_HALF) { snap = 0u; break; }
-                    u32 t0 = sys_ticks();
-                    u32 nxt = gx9_drag_snap_step(cur, target);
-                    lock_scratch();
-                    if (zone == GX9_GEST_LEFT_EDGE) {
-                        u32 span = PEEK_X + PEEK_W;
-                        u32 p = (nxt > span) ? span : nxt;
-                        if (cur > p) {
-                            gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, p, PEEK_Y, cur - p, PEEK_H, g_zero_row);
-                            gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, p, PEEK_Y, cur - p, PEEK_H, g_zero_row);
-                        }
-                        if (p > PEEK_W) {
-                            gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, 0u, PEEK_Y, p - PEEK_W, PEEK_H, g_zero_row);
-                            gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, 0u, PEEK_Y, p - PEEK_W, PEEK_H, g_zero_row);
-                        }
-                        if (p > 0u) gx9_paint_peek_anim_locked(0u, span - p, gx9_drag_alpha_q8(p, span));
-                    } else if (zone == GX9_GEST_RIGHT_EDGE) {
-                        u32 span = UI_SCR_W - CC_X;
-                        u32 p = (nxt > span) ? span : nxt;
-                        if (cur > p) {
-                            gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, UI_SCR_W - cur, CC_Y, cur - p, CC_H, g_zero_row);
-                            gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, UI_SCR_W - cur, CC_Y, cur - p, CC_H, g_zero_row);
-                        }
-                        if (p > CC_W) {
-                            gx9_osd_clear_stride_cached(GX9_OSD0, g_disp_cur.stride_b, UI_SCR_W - (p - CC_W), CC_Y, p - CC_W, CC_H, g_zero_row);
-                            gx9_osd_clear_stride_cached(GX9_OSD1, g_disp_cur.stride_b, UI_SCR_W - (p - CC_W), CC_Y, p - CC_W, CC_H, g_zero_row);
-                        }
-                        if (p > 0u) gx9_paint_ctrl_locked(0u, span - p, gx9_drag_alpha_q8(p, span));
-                    } else if (zone == GX9_GEST_TOP_EDGE) {
-                        gx9_paint_top_shade_locked(nxt, cur);
-                    }
-                    unlock_scratch();
-                    cur = nxt;
-                    g_ldr.heartbeat = 0u;
-                    while ((sys_ticks() - t0) < 16u) dly_tsk(2u);
-                }
-                g_ui_animating = 0u;
-            }
+            if (g_ldr.raw_keys & GX9_K_SHUTTER_HALF) snap = 0u;
             g_drag.active = 0u;
             g_drag.started = 0u;
             g_drag.zone = GX9_GEST_NONE;
@@ -5578,7 +5413,9 @@ static int gx9_ldr_step(void)
         g_ft_from_peek = 0u;
         gx9_vis_reapply_all();
         gx9_ui_refresh_state();
-        gx9_play_open_animation();
+        gx9_get_disp_geom(&g_disp_cur);
+        if (!g_disp_cur.is_1to1) gx9_clear_fullscreen_both();
+        gx9_paint_dirty(DIRTY_FULL);
         return 1;
     }
 
@@ -5590,7 +5427,7 @@ static int gx9_ldr_step(void)
         g_dual_peek_down = 0u;
         gx9_vis_reapply_all();
         gx9_ui_refresh_state();
-        gx9_play_ctrl_open_animation();
+        gx9_open_panels();
         return 1;
     }
 
@@ -5606,7 +5443,7 @@ static int gx9_ldr_step(void)
         g_dual_peek_down = 0u;
         gx9_vis_reapply_all();
         gx9_ui_refresh_state();
-        gx9_play_dual_open_animation();
+        gx9_open_panels();
         return 1;
     }
 
@@ -6085,13 +5922,13 @@ static int gx9_ldr_step(void)
                 }
             }
 
-        /* === Page 5: DISPLAY SETTINGS (显示设置: 语言 / 导航 / HUD图标 / 极简HUD / 屏显校色 / 动画) === */
+        /* === Page 5: DISPLAY SETTINGS (显示设置: 语言 / 导航 / HUD图标 / 极简HUD / 屏显校色) === */
         } else if (g_ui.page == UI_PAGE_INTERFACE) {
             if (btn_del) {
                 g_ui.page = UI_PAGE_TOOLS; dirty = DIRTY_FULL;
             } else {
                 if (ud != 0) {
-                    int nr = ((int)g_ui.iface_row + ud) % 6; if (nr < 0) nr += 6;
+                    int nr = ((int)g_ui.iface_row + ud) % UI_IFACE_ROWS; if (nr < 0) nr += UI_IFACE_ROWS;
                     g_ui.iface_row = (u32)nr;
                     dirty = DIRTY_FULL;
                 }
@@ -6115,7 +5952,6 @@ static int gx9_ldr_step(void)
                             }
                             case 2u: g_prefs.lv_badge_on   ^= 1u; break;
                             case 3u: g_prefs.custom_hud_on ^= 1u; break;
-                            case 5u: g_prefs.anim_on       ^= 1u; break;
                         }
                         g_cfg_dirty = 1u;
                         g_cfg_wait_ticks = 0u;
@@ -6381,7 +6217,7 @@ static int gx9_ldr_step(void)
 
     /* 2. 50 Hz Anti-Bleed Front-Buffer Shield while NOVA full-screen menu is open:
      *    Checks TRUE FRONT buffer (GX9_VOU_DISP_GEOM) so any stray native write heals immediately! */
-    if (g_ldr.open && !g_ui.peek && !g_ui_draw_lock && !g_ui_animating && g_sent_valid) {
+    if (g_ldr.open && !g_ui.peek && !g_ui_draw_lock && g_sent_valid) {
         u32 front = (*(const volatile u32 *)GX9_VOU_DISP_GEOM) & ~0xf0000000u;
         if (front != GX9_OSD0 && front != GX9_OSD1) front = GX9_OSD0;
         if (!gx9_sentinels_clean_uc(front)) {
@@ -6392,13 +6228,13 @@ static int gx9_ldr_step(void)
 
     /* 3. Sample separately for watermark when live HUD is inactive. */
     static u32 s_accel_div;
-    if (g_wm.enabled && (!g_prefs.custom_hud_on || g_ldr.open) && !g_ui_animating && ++s_accel_div >= 5u) {
+    if (g_wm.enabled && (!g_prefs.custom_hud_on || g_ldr.open) && ++s_accel_div >= 5u) {
         s_accel_div = 0u;
         gx9_poll_live_accel(0);
     }
 
     /* 4. Custom 3:2 Minimalist Live View HUD + Low-Latency Partial Spirit-Level Frame Insertion */
-    if (!g_ldr.open && !g_ctrl.active && !(g_drag.active && g_drag.started) && g_prefs.custom_hud_on && !g_ui_draw_lock && !g_ui_animating) {
+    if (!g_ldr.open && !g_ctrl.active && !(g_drag.active && g_drag.started) && g_prefs.custom_hud_on && !g_ui_draw_lock) {
         if (g_ui.hud_level_on && !g_hud_native_modal && gx9_st_plain_liveview()) {
             gx9_level_poll_now(now);
         } else if (!g_ui.hud_level_on && g_wm.enabled && (now - g_level_poll_tick) >= 100u) {
@@ -7114,7 +6950,6 @@ static void gx9_try_warm_resurrect(u32 from_tag)
     irq_restore(irq);
 
     g_ui_draw_lock = 0u;
-    g_ui_animating = 0u;
     g_sent_valid   = 0u;
     g_ldr.open     = 0u;
     g_ui.peek      = 0u;
@@ -7189,7 +7024,6 @@ static void gx9_sd_boot_task(u32 exinf)
         g_grain_armed = 0u;
         g_hud_native_modal = g_hud_qmenu_req = 0u;
         g_ui_draw_lock = 0u;
-        g_ui_animating = 0u;
         g_sent_valid   = 0u;
         g_ldr.open     = 0u;
         g_ui.peek      = 0u;
@@ -7317,7 +7151,6 @@ int gx9_sd_entry(void *arg)
         g_ldr.open = 0u;
         g_ui.peek  = 0u;
         g_ui_draw_lock = 0u;
-        g_ui_animating = 0u;
         g_sent_valid   = 0u;
         gx9_install_hooks();
         gx9_level_invalidate_front();

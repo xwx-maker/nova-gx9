@@ -145,7 +145,13 @@ int main(void)
     test_rows(UI_PAGE_ADJUST,8);
     test_rows(UI_PAGE_CAL,15);
     test_rows(UI_PAGE_WATERMARK,8);
-    test_rows(UI_PAGE_INTERFACE,6);
+    ui.page=UI_PAGE_INTERFACE;
+    ui.iface_row=5; ui.iface_scroll=1; ui.prefs.reserved_anim=1;
+    gx9_ui_sync_list(&ui,1);
+    assert(!ui.iface_row && !ui.iface_scroll);
+    for (unsigned i=0;i<5;i++) tap(600,75+i*78,UI_HIT_ROW,i);
+    gx9_ui_hit_t obsolete;
+    assert(!gx9_ui_hit_test(&ui,854,400,&obsolete));
     test_rows(UI_PAGE_LUT_MGR,24);
     test_pixels();
     test_frame();
@@ -159,5 +165,5 @@ int main(void)
         gx9_read_dials(packet,&front,&rear);
         assert(front==-d && !rear);
     }
-    puts("PASS menu: 46 viewports, touch, sliders, save error, partial repaint, WM/Fn, dial packets");
+    puts("PASS menu: 45 viewports, touch, sliders, save error, partial repaint, WM/Fn, dial packets");
 }

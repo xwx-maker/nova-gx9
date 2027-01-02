@@ -37,8 +37,6 @@
 #define CC_BAR_W         316
 #define CC_BAR_H         32
 
-#define CC_ANIM_FRAMES   8u
-
 enum {
     CC_ITEM_FILM      = 0u,
     CC_ITEM_STRENGTH  = 1u,
@@ -113,14 +111,6 @@ typedef struct {
     u8  param;       /* tile index 0..8 */
     i16 pct;         /* 0..100 for slider */
 } gx9_ctrl_hit_t;
-
-/* Right-to-left cubic ease-out slide offsets (px) & fade-in alpha (Q8: 0..256) */
-static const u16 gx9_ctrl_slide_x[CC_ANIM_FRAMES] = {
-    256u, 176u, 114u, 68u, 36u, 16u, 5u, 0u
-};
-static const u16 gx9_ctrl_alpha_q8[CC_ANIM_FRAMES] = {
-    64u, 112u, 152u, 188u, 216u, 236u, 248u, 256u
-};
 
 /* Live View edge gesture tracker (called in Task-14 touch hook when neither NOVA nor CC is open).
  * Returns GX9_GEST_TRIG_* if a gesture fired, and sets *swallow_out=1 if touch should be hidden from OEM FW. */
